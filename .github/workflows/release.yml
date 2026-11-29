@@ -1,6 +1,6 @@
 name: release
 
-# Cut a release by pushing a tag:  git tag v0.2.0 && git push origin v0.2.0
+# Cut a release by pushing a tag:  git tag v0.2.1 && git push origin v0.2.1
 #
 # Jobs:
 #   1. build   — validate and compile standalone binaries on native Linux runners
@@ -105,11 +105,12 @@ jobs:
           body: |
             ## Changes
 
-            - Six agent integrations: Pi, Codex, Claude Code, opencode, Cursor, and VS Code.
-            - Prompt provenance distinguishes stored prompts, reconstruction, saved fragments, and unavailable content.
-            - Expandable session metadata and corrected Codex model, thinking-level, and cached-token reporting.
-            - Press `y` to copy system prompts or expanded commands and messages to the terminal clipboard.
-            - OpenTUI Core UI with verified navigation, readers, and search behavior.
+            - Fix AUR publishing: the generated PKGBUILD now lives in the workspace so the
+              containerized deploy action can read it (v0.2.0 never reached the AUR).
+            - Dependency refresh (effect, biome, @types/bun) and README/repo metadata updates.
+            - Includes everything from v0.2.0: six agent integrations (Pi, Codex, Claude Code,
+              opencode, Cursor, VS Code), prompt provenance labels, fuzzy content search, and
+              `y` to copy prompts/messages to the clipboard.
 
             ## Install
 
@@ -155,14 +156,16 @@ jobs:
           sed -e "s/^pkgver=.*/pkgver=${PKGVER}/" \
               -e "s/REPLACE_SHA_X64/${SHA_X64}/" \
               -e "s/REPLACE_SHA_AARCH64/${SHA_ARM64}/" \
-              aur/agent-context-viewer-bin/PKGBUILD > /tmp/acv-PKGBUILD
-          cat /tmp/acv-PKGBUILD
+              aur/agent-context-viewer-bin/PKGBUILD > aur-PKGBUILD
+          cat aur-PKGBUILD
 
       - name: Publish to AUR
         uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
         with:
           pkgname: agent-context-viewer-bin
-          pkgbuild: /tmp/acv-PKGBUILD
+          # Must be inside the workspace: the action runs in a Docker container
+          # that only mounts $GITHUB_WORKSPACE, not the runner's /tmp.
+          pkgbuild: ./aur-PKGBUILD
           commit_username: ${{ secrets.AUR_USERNAME }}
           commit_email: ${{ secrets.AUR_EMAIL }}
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

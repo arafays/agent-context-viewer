@@ -131,17 +131,23 @@ checked your OpenRouter balance.
 
 ## Install & run
 
+**Prebuilt binary** (recommended): see [Releases & AUR](#releases--aur) below —
+`paru -S agent-context-viewer-bin` on Arch, or download `acv-linux-x64` /
+`acv-linux-aarch64` from the [latest release](https://github.com/arafays/agent-context-viewer/releases/latest).
+
+**From source:**
+
 ```sh
 mise install                # pinned Bun and aube versions
 aube install --frozen-lockfile
-aube run start
+aube run start              # launches the TUI (the `acv` bin in package.json)
 ```
 
-The `acv` bin is defined in `package.json`:
+`acv --help` prints usage; `acv --version` prints the version.
 
-```sh
-aube run start
-```
+Sessions are read locally and read-only from each agent's own storage
+(`~/.pi`, `~/.codex`, `~/.claude/projects`, `~/.local/share/opencode`, Cursor's
+`state.vscdb`, VS Code's chat sessions). Nothing is uploaded anywhere.
 
 ## Releases & AUR
 
@@ -168,8 +174,8 @@ aube run verify:codex
 aube run build:release
 aube run verify:release
 # Commit and push the release changes first; package.json must match the tag.
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.1
+git push origin v0.2.1
 ```
 
 A manual workflow dispatch builds downloadable Actions artifacts without
@@ -192,7 +198,7 @@ chmod +x acv && sudo install -m755 acv /usr/local/bin/acv
 acv
 ```
 
-The workflow needs three repo secrets: `AUR_SSH_PRIVATE_KEY` (ed25519 key
+The AUR job needs three repo secrets: `AUR_SSH_PRIVATE_KEY` (ed25519 key
 whose public half is registered at <https://aur.archlinux.org/account/ARafayS> →
 SSH Keys), `AUR_USERNAME`, and `AUR_EMAIL`.
 
@@ -241,21 +247,26 @@ src/
                     tokens from message.data; tool call/result/tool-type parts grouped
                     per request; compaction-aware cutoff for truthfully showing
                     +N/−M diff (history replaced by summary bulk)
+    cursor/         state.vscdb composer + bubble transcripts
+    vscode/         Copilot mutation-log chat sessions + session-store.db
   engine/
     turns.ts        turn summarization, token totals
     context-diff.ts before/after diff, compaction markers, token curve (uses each
                     point's own contextTokens — adapters define full-context metric)
     tokens.ts       token formatting, bars, relative time
+    session-store.ts  Effect-based session loading/caching
+    meta-cache.ts   on-disk session metadata cache
     transcript-lines.ts  flatten sessions to single-line searchable units
                     (header `[tool] [project] [model] [date] [turn N] tag` + content)
     search-index.ts fff-backed content index: per-session cache files in
                     ~/.cache/acv/, fuzzy grep wrapper, stale cleanup
   vendor/pi/        vendored Pi internals (MIT) — session-context, system-prompt,
                     context-files, messages, tool-snippets (generated)
-  ui/               home, session-list, session-detail, context-view,
-                    system-prompt-view, context-files-view, search-panel,
-                    components
-  app.tsx           screen routing + help
+  ui/               OpenTUI Core screens: home, session-list, session-detail,
+                    context-view, system-prompt-view, context-files-view,
+                    search-panel, reader, theme, clipboard (OSC 52)
+  app.ts            screen routing + help
+  main.tsx          CLI entry (--help / --version)
 scripts/
   extract-tool-snippets.ts  regenerates vendor/pi/tool-snippets.ts from installed pi
   smoke.ts                  adapter sanity check against real Pi sessions
@@ -264,9 +275,11 @@ scripts/
   smoke-opencode.ts         opencode adapter sanity check (952 sessions)
   smoke-cursor.ts           cursor adapter sanity check (state.vscdb composers)
   smoke-vscode.ts           vscode adapter sanity check (Copilot chat sessions)
-  all-tools-ui-test.tsx     drives the full UI across every available adapter
-  render-test.tsx           headless snapshot of every screen
-  render-loop-test.tsx      drives the full UI with fake stdin/stdout
+  verify-ui.ts              drives every screen headlessly at several terminal sizes
+  verify-codex-fixture.ts   codex adapter checks against a fixture
+  verify-compaction.ts      compaction / before-after diff checks
+  verify-integrations.ts    adapter discovery checks across installed agents
+  verify-release.ts         smoke-tests a compiled standalone binary
   build-release.ts          compiles standalone acv binaries (bun build --compile)
 ```
 

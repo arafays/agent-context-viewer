@@ -1,6 +1,6 @@
 {
   "name": "agent-context-viewer",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "TUI that shows how AI coding agents assemble context — system prompts, AGENTS.md files, per-turn context before/after, and full transcripts.",
   "license": "MIT",
