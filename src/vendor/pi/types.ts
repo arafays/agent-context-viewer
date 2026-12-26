@@ -1,6 +1,6 @@
 /**
  * Minimal structural types for vendored Pi session/context code.
- * Mirrors the shapes from @earendil-works/pi-coding-agent 0.87.1 dist (MIT),
+ * Mirrors the shapes from @earendil-works/pi-coding-agent 1.12.0 dist (MIT),
  * verified against `dist/core/session-manager.d.ts` and `dist/core/messages.d.ts`.
  * Types are intentionally loose where the runtime data is polymorphic.
  */
@@ -49,6 +49,10 @@ export interface AgentMessage {
   model?: string
   modelId?: string
   excludeFromContext?: boolean
+  /** system messages: prompt sections patched by name (null removes one) and tool changes */
+  sections?: Record<string, string | null>
+  toolsAdded?: Array<{ name: string; description?: string }>
+  toolsRemoved?: Array<{ name: string }>
   [k: string]: unknown
 }
 

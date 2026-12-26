@@ -10,13 +10,13 @@
  * Layout mirrors the search-file layout from search-index.ts:
  *   <cacheRoot>/meta/<tool>/<project>/<sanitizedId>.json
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { SessionMeta } from "../adapters/types.ts"
+import { ensureCacheRoot, ensurePrivateDir, safeSegment, writePrivateFile } from "./private-fs.ts"
 
 /** Bump when a SessionMeta/cache schema change invalidates old sidecars. */
-const CURRENT_VERSION = 2
+const CURRENT_VERSION = 3
 
 export interface CachedSession {
   /** cache schema version (CURRENT_VERSION); mismatches are treated as a miss */
@@ -43,24 +43,22 @@ export interface MetaCache {
   dir: string
 }
 
-function cacheRoot(): string {
-  const base = process.env.XDG_CACHE_HOME?.trim() ? process.env.XDG_CACHE_HOME : join(homedir(), ".cache")
-  return join(base, "acv")
-}
-
 /**
  * Deterministic per-session cache key, mirroring sessionFileName() in
  * search-index.ts: <tool>/<project>/<sanitizedId> (no extension).
  */
 export function metaCacheKey(meta: { tool: string; project?: string; cwd?: string; id: string }): string {
-  const safeProject = (meta.project || meta.cwd || "misc").replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "") || "misc"
-  const safeId = (meta.id || "session").replace(/[^\w.-]+/g, "_").slice(0, 120) || "session"
+  const safeProject = safeSegment(
+    (meta.project || meta.cwd || "misc").replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, ""),
+    "misc"
+  )
+  const safeId = safeSegment((meta.id || "session").slice(0, 120), "session")
   return join("meta", meta.tool, safeProject, safeId)
 }
 
 export function createMetaCache(): MetaCache {
-  const dir = join(cacheRoot(), "meta")
-  mkdirSync(dir, { recursive: true })
+  const dir = join(ensureCacheRoot(), "meta")
+  ensurePrivateDir(dir)
 
   const fileFor = (key: string): string => {
     // keys already start with "meta/" — strip so join keeps them nested
@@ -92,10 +90,8 @@ export function createMetaCache(): MetaCache {
   const write = (key: string, entry: CachedSessionInput): void => {
     const file = fileFor(key)
     try {
-      mkdirSync(dirname(file), { recursive: true })
-      const tmp = `${file}.tmp-${process.pid}`
-      writeFileSync(tmp, JSON.stringify({ version: CURRENT_VERSION, ...entry }), "utf8")
-      renameSync(tmp, file)
+      ensurePrivateDir(dirname(file))
+      writePrivateFile(file, JSON.stringify({ version: CURRENT_VERSION, ...entry }))
     } catch {
       /* cache is best-effort */
     }

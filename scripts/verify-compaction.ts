@@ -1,14 +1,17 @@
 import { discoverSessions, loadSession } from "../src/adapters/pi/index.ts";
-import { buildContextPoints } from "../src/adapters/pi/context.ts";
 import { buildRequestSteps, sessionCurve } from "../src/engine/context-diff.ts";
 
 const sessions = discoverSessions();
-const comp = sessions.find((m) => m.compactionCount > 0)!;
+const comp = sessions.find((m) => m.compactionCount > 0);
+if (!comp) {
+  console.log(`verify-compaction skipped: none of ${sessions.length} Pi sessions has a compaction`);
+  process.exit(0);
+}
 console.log(`compaction session: ${comp.path.split("/").pop()}`);
 const s = loadSession(comp.path);
 const compactions = s.turns.flatMap((t) =>
   t.events.filter((e) => e.kind === "compaction").map((e) => ({
-    entryIndex: t.entryEnd,
+    entryIndex: typeof e.entryIndex === "number" ? e.entryIndex : t.entryEnd,
     tokensBefore: (e as { tokensBefore?: number }).tokensBefore ?? 0,
     summary: String(e.summary ?? ""),
     readFiles: [] as string[],

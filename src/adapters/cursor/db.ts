@@ -13,9 +13,10 @@
  * opened instead.
  */
 import { Database } from "bun:sqlite"
-import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs"
-import { homedir, tmpdir } from "node:os"
+import { existsSync } from "node:fs"
+import { homedir } from "node:os"
 import { basename, join } from "node:path"
+import { copyDatabasePrivately } from "../../engine/private-fs.ts"
 
 /** Cursor's config dir (honors XDG_CONFIG_HOME, falls back to ~/.config). */
 export function cursorConfigDir(): string {
@@ -47,7 +48,7 @@ export interface OpenedDb {
 }
 
 /**
- * Open a SQLite store read-only. Falls back to a snapshot copy in the tmp dir
+ * Open a SQLite store read-only. Falls back to an owner-only snapshot copy
  * when the live file cannot be read directly. Returns null when the store
  * does not exist or neither open works (caller treats it as "tool unavailable").
  */
@@ -61,23 +62,15 @@ export function openReadonly(path: string): OpenedDb | null {
     /* direct open failed → snapshot copy below */
   }
   try {
-    const dir = join(tmpdir(), "opencode")
-    mkdirSync(dir, { recursive: true })
-    const copy = join(dir, `cursor-${basename(path)}-${process.pid}.db`)
-    copyFileSync(path, copy)
-    for (const side of ["-wal", "-shm"]) {
-      if (existsSync(path + side)) copyFileSync(path + side, copy + side)
-    }
-    const db = new Database(copy, { readonly: true })
+    const copy = copyDatabasePrivately(path)
+    const db = new Database(copy.path, { readonly: true })
     db.query(`SELECT 1`).get()
     return {
       db,
       sourcePath: path,
       dispose: () => {
         db.close()
-        rmSync(copy, { force: true })
-        rmSync(`${copy}-wal`, { force: true })
-        rmSync(`${copy}-shm`, { force: true })
+        copy.remove()
       }
     }
   } catch {

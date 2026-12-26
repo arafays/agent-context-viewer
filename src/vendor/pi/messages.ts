@@ -1,6 +1,6 @@
 /**
- * Vendored from @earendil-works/pi-coding-agent 0.87.1 `dist/core/messages.js` (MIT).
- * Verified line-by-line against 0.87.1 dist (.js runtime + .d.ts types).
+ * Vendored from @earendil-works/pi-coding-agent 1.12.0 `dist/core/messages.js` (MIT).
+ * Verified line-by-line against 1.12.0 dist (.js runtime + .d.ts types).
  * See NOTE.md in this directory.
  */
 import type { AgentMessage, ContentBlock } from "./types.ts"
@@ -25,6 +25,8 @@ export function bashExecutionToText(msg: {
   exitCode?: number | null
   truncated?: boolean
   fullOutputPath?: string
+  /** Why the full output could not be saved, when it was truncated. */
+  fullOutputError?: string
 }): string {
   let text = `Ran \`${msg.command}\`\n`
   if (msg.output) {
@@ -37,10 +39,17 @@ export function bashExecutionToText(msg: {
   } else if (msg.exitCode !== null && msg.exitCode !== undefined && msg.exitCode !== 0) {
     text += `\n\nCommand exited with code ${msg.exitCode}`
   }
-  if (msg.truncated && msg.fullOutputPath) {
-    text += `\n\n[Output truncated. Full output: ${msg.fullOutputPath}]`
+  if (msg.truncated) {
+    text += `\n\n[${bashTruncationNote(msg)}]`
   }
   return text
+}
+
+/** What a truncated bash execution says about its full output: where it is, or why it could not be saved. */
+export function bashTruncationNote(msg: { fullOutputPath?: string; fullOutputError?: string }): string {
+  if (msg.fullOutputPath) return `Output truncated. Full output: ${msg.fullOutputPath}`
+  if (msg.fullOutputError) return `Output truncated. Could not save the full output: ${msg.fullOutputError}`
+  return "Output truncated"
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): AgentMessage {

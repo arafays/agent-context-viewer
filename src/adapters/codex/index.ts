@@ -7,11 +7,16 @@
  *   - user-role messages                   → AGENTS.md, skills, real prompts (embedded!)
  *   - response_item (message/reasoning/tool calls) + event_msg token_count → per-request usage
  *   - turn_context                          → model, effort, sandbox per turn
+ *   - compacted                             → summary + the exact history that replaced the old one
+ *
+ * Codex compresses rollouts older than a week to `rollout-*.jsonl.zst` and moves
+ * archived threads to ~/.codex/archived_sessions; both are read.
  */
 import type { Dirent } from "node:fs"
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
+import { constants, zstdDecompressSync } from "node:zlib"
 import { isFresh as cacheIsFresh, type MetaCache, metaCacheKey } from "../../engine/meta-cache.ts"
 import { SearchFileBuilder } from "../../engine/transcript-lines.ts"
 import type {
@@ -30,9 +35,19 @@ const SCAN_BYTES = 64 * 1024
 const MAX_FIRST_LINE_BYTES = 1024 * 1024
 const zeroUsage = (): UsageTotals => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 })
 
+function codexHome(): string {
+  return process.env.CODEX_HOME ? process.env.CODEX_HOME : join(homedir(), ".codex")
+}
+
 export function getSessionsDir(): string {
-  const root = process.env.CODEX_HOME ? process.env.CODEX_HOME : join(homedir(), ".codex")
-  return join(root, "sessions")
+  return join(codexHome(), "sessions")
+}
+
+/** rollout-<timestamp>-<id>.jsonl[.zst] → <timestamp>-<id> */
+function idFromPath(path: string): string {
+  return basename(path)
+    .replace(/^rollout-/, "")
+    .replace(/\.jsonl(\.zst)?$/, "")
 }
 
 type RawEvent = {
@@ -51,7 +66,32 @@ function parseLine(line: string): RawEvent | null {
   return null
 }
 
+/** First line of a compressed rollout: decompress a prefix, or everything when that is not enough. */
+function readFirstLineCompressed(path: string): string {
+  try {
+    const fd = openSync(path, "r")
+    let head: Buffer
+    try {
+      const buf = Buffer.alloc(SCAN_BYTES)
+      head = buf.subarray(0, readSync(fd, buf, 0, SCAN_BYTES, 0))
+    } finally {
+      closeSync(fd)
+    }
+    const text = zstdDecompressSync(head, { finishFlush: constants.ZSTD_e_flush }).toString("utf8")
+    const nl = text.indexOf("\n")
+    if (nl !== -1) return text.slice(0, nl + 1)
+  } catch {
+    /* truncated input rejected → full read below */
+  }
+  try {
+    return readFileAll(path).split("\n", 1)[0] ?? ""
+  } catch {
+    return ""
+  }
+}
+
 function readFirstLine(path: string): string {
+  if (path.endsWith(".zst")) return readFirstLineCompressed(path)
   try {
     const fd = openSync(path, "r")
     try {
@@ -92,7 +132,25 @@ function walkSessionFiles(dir: string, out: string[]): void {
     if (e.name.startsWith(".")) continue
     const full = join(dir, e.name)
     if (e.isDirectory()) walkSessionFiles(full, out)
-    else if (e.isFile() && e.name.startsWith("rollout-") && e.name.endsWith(".jsonl")) out.push(full)
+    else if (e.isFile() && /^rollout-.*\.jsonl(\.zst)?$/.test(e.name)) {
+      // while Codex swaps one for the other both can exist; the plain file wins
+      if (e.name.endsWith(".zst") && existsSync(full.slice(0, -".zst".length))) continue
+      out.push(full)
+    }
+  }
+}
+
+const TOOL_OUTPUT_TYPES = new Set(["function_call_output", "custom_tool_call_output", "tool_search_output"])
+
+function readUsage(u: Record<string, unknown> | undefined): RequestUsage | null {
+  if (!u) return null
+  const cacheRead = num(u.cached_input_tokens)
+  return {
+    // Codex input_tokens includes cached_input_tokens. Normalize uncached input.
+    input: Math.max(0, num(u.input_tokens) - cacheRead),
+    output: num(u.output_tokens),
+    cacheRead,
+    cacheWrite: num(u.cache_write_input_tokens)
   }
 }
 
@@ -102,6 +160,8 @@ function countKinds(text: string) {
   let user = 0
   let assistant = 0
   let toolResults = 0
+  let compactions = 0
+  let usage: RequestUsage | null = null
   let model: string | undefined
   let thinkingLevel: string | undefined
   for (const line of text.split("\n")) {
@@ -112,14 +172,18 @@ function countKinds(text: string) {
       if (typeof payload.model === "string") model = payload.model
       if (typeof payload.effort === "string") thinkingLevel = payload.effort
     }
+    if (event.type === "compacted") compactions++
+    if (event.type === "event_msg" && payload.type === "token_count") {
+      const info = payload.info as { total_token_usage?: Record<string, unknown> } | null | undefined
+      usage = readUsage(info?.total_token_usage) ?? usage
+    }
     if (event.type !== "response_item") continue
     messageCount++
     if (payload.type === "message" && payload.role === "user") user++
     else if (payload.type === "message" && payload.role === "assistant") assistant++
-    else if (["function_call_output", "custom_tool_call_output", "tool_call_output"].includes(String(payload.type)))
-      toolResults++
+    else if (TOOL_OUTPUT_TYPES.has(String(payload.type))) toolResults++
   }
-  return { messageCount, user, assistant, toolResults, model, thinkingLevel }
+  return { messageCount, user, assistant, toolResults, compactions, usage, model, thinkingLevel }
 }
 
 function readFileAll(path: string): string {
@@ -133,17 +197,15 @@ function readFileAll(path: string): string {
       if (n <= 0) break
       off += n
     }
-    return buf.toString("utf8")
+    return (path.endsWith(".zst") ? zstdDecompressSync(buf) : buf).toString("utf8")
   } finally {
     closeSync(fd)
   }
 }
 
 export function discoverSessions(cache?: MetaCache): SessionMeta[] {
-  const dir = getSessionsDir()
-  if (!existsSync(dir)) return []
   const files: string[] = []
-  walkSessionFiles(dir, files)
+  for (const dir of [getSessionsDir(), join(codexHome(), "archived_sessions")]) walkSessionFiles(dir, files)
   const metas: SessionMeta[] = []
   for (const path of files) {
     try {
@@ -151,12 +213,7 @@ export function discoverSessions(cache?: MetaCache): SessionMeta[] {
       const header = parseLine(readFirstLine(path))
       const payload = header?.payload ?? {}
       const cwd = typeof payload.cwd === "string" ? payload.cwd : ""
-      const id =
-        typeof payload.id === "string"
-          ? payload.id
-          : basename(path)
-              .replace(/^rollout-/, "")
-              .replace(/\.jsonl$/, "")
+      const id = typeof payload.id === "string" ? payload.id : idFromPath(path)
       const project = cwd.split("/").filter(Boolean).pop() ?? "unknown"
       // Cache hit: reuse the parsed meta (counters + searchText) without
       // reading the whole file twice.
@@ -186,9 +243,9 @@ export function discoverSessions(cache?: MetaCache): SessionMeta[] {
         userMessages: counts.user,
         assistantMessages: counts.assistant,
         toolResults: counts.toolResults,
-        tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        compactionCount: 0,
-        customTypes: []
+        tokens: counts.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        compactionCount: counts.compactions,
+        customTypes: counts.compactions ? [{ type: "compaction", count: counts.compactions }] : []
       }
       const searchText = buildSearchText(metaBase, text)
       const meta: SessionMeta = {
@@ -239,23 +296,39 @@ function buildSearchText(meta: SessionMeta, text: string): string {
       .join("\n")
       .trim()
     if (!t) continue
-    if (role === "user" && !t.startsWith("# AGENTS.md instructions for") && !t.trimStart().startsWith("<skill>")) {
+    if (role === "user" && !isInjected(t)) {
       b.emit(turn, "user", t)
     } else if (role === "assistant") {
       b.emit(turn, "assistant", t)
     } else if (role === "developer") {
       b.emit(turn, "developer", t)
     }
-    if (role === "user") turn++
+    if (role === "user" && !isInjected(t)) turn++
   }
   return b.toString()
+}
+
+/** User-role messages Codex writes itself (context, not something the user typed). */
+const INJECTED_PREFIXES = [
+  "# AGENTS.md instructions",
+  "<skill>",
+  "<user_instructions>",
+  "<environment_context>",
+  "<environments_instructions>",
+  "<turn_aborted>",
+  "<subagent_notification>"
+]
+
+function isInjected(text: string | undefined): boolean {
+  const t = text?.trimStart() ?? ""
+  return INJECTED_PREFIXES.some((prefix) => t.startsWith(prefix))
 }
 
 // ---------------------------------------------------------------------------
 // full load
 // ---------------------------------------------------------------------------
 
-type ItemKind = "developer" | "user" | "assistant" | "reasoning" | "tool_call" | "tool_output"
+type ItemKind = "developer" | "user" | "assistant" | "reasoning" | "tool_call" | "tool_output" | "compaction" | "agent"
 
 interface Item {
   line: number
@@ -275,6 +348,68 @@ interface RequestUsage {
   output: number
   cacheRead: number
   cacheWrite: number
+}
+
+/** Text of a message content array or a tool output (string, or structured content items). */
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return content == null ? "" : JSON.stringify(content)
+  return (content as Array<{ type?: string; text?: string }>)
+    .map((b) => (typeof b?.text === "string" ? b.text : b?.type ? `[${b.type}]` : ""))
+    .join("\n")
+    .trim()
+}
+
+/** One Responses API item (a `response_item` payload or a `replacement_history` entry). */
+function toItem(p: Record<string, unknown>, line: number, timestamp: number): Item | null {
+  const at = { line, timestamp }
+  const callId = typeof p.call_id === "string" ? p.call_id : undefined
+  switch (p.type) {
+    case "message": {
+      const role = p.role === "system" ? "developer" : p.role
+      if (role !== "developer" && role !== "user" && role !== "assistant") return null
+      return { ...at, kind: role, text: contentText(p.content) }
+    }
+    case "agent_message":
+      return { ...at, kind: "agent", text: `${String(p.author)} → ${String(p.recipient)}\n${contentText(p.content)}` }
+    case "reasoning": {
+      const summary = contentText(p.summary)
+      const text = contentText(p.content)
+      const encrypted = !summary && !text && typeof p.encrypted_content === "string"
+      return { ...at, kind: "reasoning", summary, text: encrypted ? "[reasoning encrypted]" : text }
+    }
+    case "function_call":
+    case "custom_tool_call": {
+      const name = typeof p.name === "string" ? p.name : "tool"
+      const toolName = typeof p.namespace === "string" && p.namespace ? `${p.namespace}.${name}` : name
+      return { ...at, kind: "tool_call", toolName, toolCallId: callId ?? `call-${line}`, input: p.input ?? p.arguments }
+    }
+    case "local_shell_call":
+      return { ...at, kind: "tool_call", toolName: "local_shell", toolCallId: callId, input: p.action }
+    case "tool_search_call":
+      return { ...at, kind: "tool_call", toolName: "tool_search", toolCallId: callId, input: p.arguments }
+    case "web_search_call":
+      return { ...at, kind: "tool_call", toolName: "web_search", toolCallId: callId, input: p.action }
+    case "image_generation_call":
+      return { ...at, kind: "tool_call", toolName: "image_generation", input: p.revised_prompt }
+    case "function_call_output":
+    case "custom_tool_call_output":
+      return {
+        ...at,
+        kind: "tool_output",
+        toolCallId: callId,
+        output: contentText(p.output),
+        isError: p.is_error === true || p.isError === true
+      }
+    case "tool_search_output":
+      return { ...at, kind: "tool_output", toolCallId: callId, output: contentText(p.tools) }
+    case "compaction":
+    case "compaction_summary":
+    case "context_compaction":
+      return { ...at, kind: "compaction", text: "[compacted history, encrypted by the provider]" }
+    default:
+      return null
+  }
 }
 
 interface CodexParse {
@@ -304,20 +439,7 @@ function isoToEpoch(ts: string | undefined, fallback: number): number {
 
 export function loadSession(path: string): AgentSession {
   const st = statSync(path)
-  const fd = openSync(path, "r")
-  let text: string
-  try {
-    const buf = Buffer.alloc(st.size)
-    let off = 0
-    while (off < st.size) {
-      const n = readSync(fd, buf, off, st.size - off, off)
-      if (n <= 0) break
-      off += n
-    }
-    text = buf.toString("utf8")
-  } finally {
-    closeSync(fd)
-  }
+  const text = readFileAll(path)
 
   const events: SessionEventView[] = []
   const items: Item[] = []
@@ -333,18 +455,20 @@ export function loadSession(path: string): AgentSession {
   const contextFiles: ContextFile[] = []
   const skills: CodexParse["skills"] = []
   const modelPerTurn = new Map<number, string>()
+  /** each compaction with the history that replaced everything before it */
+  const compactions: Array<{ line: number; timestamp: number; summary: string; tokensBefore: number; items: Item[] }> =
+    []
+  const advertisedTools = new Set<string>()
+  let sawMeta = false
 
   let basePath = ""
   let systemPrompt = ""
   let git: { branch?: string; repo?: string } = {}
   let modelProvider = ""
-  let id = basename(path)
-    .replace(/^rollout-/, "")
-    .replace(/\.jsonl$/, "")
+  let id = idFromPath(path)
   let startedAt = st.mtime.toISOString()
   let model: string | null = null
   let currentTurn: number | null = null
-  const lastTurnId = ""
 
   const lines = text.split("\n")
   for (let i = 0; i < lines.length; i++) {
@@ -356,6 +480,9 @@ export function loadSession(path: string): AgentSession {
 
     switch (ev.type) {
       case "session_meta": {
+        // a fork copies its parent's records, session_meta included; the first is its own
+        if (sawMeta) break
+        sawMeta = true
         id = typeof p.id === "string" ? p.id : id
         if (typeof p.cwd === "string") basePath = p.cwd
         if (typeof p.timestamp === "string") startedAt = p.timestamp
@@ -370,7 +497,7 @@ export function loadSession(path: string): AgentSession {
       }
       case "event_msg": {
         const kind = p.type as string | undefined
-        if (kind === "task_started") {
+        if (kind === "task_started" || kind === "turn_started") {
           currentTurn = turnSpans.length
           turnSpans.push({
             index: currentTurn,
@@ -378,28 +505,14 @@ export function loadSession(path: string): AgentSession {
             endLine: lineNo,
             turnId: typeof p.turn_id === "string" ? p.turn_id : undefined
           })
-        } else if (kind === "task_complete") {
+        } else if (kind === "task_complete" || kind === "turn_complete" || kind === "turn_aborted") {
           if (currentTurn !== null) turnSpans[currentTurn]!.endLine = lineNo
         } else if (kind === "token_count") {
           const info = p.info as
             | { last_token_usage?: Record<string, number>; total_token_usage?: Record<string, number> }
             | undefined
-          const u = info?.last_token_usage ?? info?.total_token_usage
-          if (u) {
-            const cacheRead = num(u.cached_input_tokens)
-            // Codex input_tokens includes cached_input_tokens. Normalize uncached input.
-            const input = Math.max(0, num(u.input_tokens) - cacheRead)
-            requests.push({
-              line: lineNo,
-              usage: {
-                input,
-                output: num(u.output_tokens),
-                cacheRead,
-                cacheWrite: num(u.cache_write_input_tokens)
-              },
-              model
-            })
-          }
+          const usage = readUsage(info?.last_token_usage ?? info?.total_token_usage)
+          if (usage) requests.push({ line: lineNo, usage, model })
         } else if (kind === "thread_settings_applied") {
           events.push({ kind: "custom", timestamp: ts, detail: "thread settings applied" })
         }
@@ -422,69 +535,36 @@ export function loadSession(path: string): AgentSession {
         break
       }
       case "response_item": {
-        const rtype = p.type as string | undefined
-        const role = p.role as string | undefined
-        if (rtype === "message" && (role === "developer" || role === "user" || role === "assistant")) {
-          const blocks = (p.content as Array<{ type?: string; text?: string }> | undefined) ?? []
-          const text = blocks
-            .map((b) => (typeof b.text === "string" ? b.text : ""))
-            .join("\n")
-            .trim()
-          if (role === "developer") {
-            items.push({ line: lineNo, kind: "developer", text, timestamp: ts })
-            // permissions instructions / multi-agent mode → context note
-          } else if (role === "user") {
-            items.push({ line: lineNo, kind: "user", text, timestamp: ts })
-            // AGENTS.md is embedded as a user message: "# AGENTS.md instructions for <path>"
-            const am = text.match(/^# AGENTS\.md instructions for (.+)$/m)
-            if (am && am[1]) {
-              const content = text.slice(text.indexOf("\n") + 1).trim()
-              contextFiles.push({
-                path: am[1],
-                content,
-                global: am[1].startsWith(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"))
-              })
-            }
-            // skills embedded as <skill><name>…</name></skill>
-            for (const m of text.matchAll(/<skill>\s*<name>([^<]+)<\/name>[\s\S]*?<path>([^<]+)<\/path>/g)) {
-              skills.push({ name: m[1]!.trim(), description: "", filePath: m[2]!.trim() })
-            }
-            for (const m of text.matchAll(/<skill>\s*<name>([^<]+)<\/name>/g)) {
-              if (!skills.some((s) => s.name === m[1]!.trim())) {
-                skills.push({ name: m[1]!.trim(), description: "", filePath: "" })
-              }
-            }
-          } else {
-            items.push({ line: lineNo, kind: "assistant", text, timestamp: ts })
+        if (p.type === "additional_tools" && Array.isArray(p.tools)) {
+          for (const tool of p.tools as Array<{ name?: unknown } | null>) {
+            if (typeof tool?.name === "string") advertisedTools.add(tool.name)
           }
-        } else if (rtype === "reasoning") {
-          const summary = typeof p.summary === "string" ? p.summary : ""
-          const content = p.content as Array<{ type?: string; text?: string }> | undefined
-          const full = content
-            ?.map((b) => (typeof b.text === "string" ? b.text : ""))
-            .join("\n")
-            .trim()
-          items.push({ line: lineNo, kind: "reasoning", text: full, summary, timestamp: ts })
-        } else if (rtype === "custom_tool_call" || rtype === "function_call") {
-          const input = p.input ?? p.arguments
-          items.push({
-            line: lineNo,
-            kind: "tool_call",
-            toolName: typeof p.name === "string" ? p.name : "tool",
-            toolCallId: typeof p.call_id === "string" ? p.call_id : `call-${lineNo}`,
-            input,
-            timestamp: ts
-          })
-        } else if (rtype === "custom_tool_call_output" || rtype === "function_call_output") {
-          items.push({
-            line: lineNo,
-            kind: "tool_output",
-            toolCallId: typeof p.call_id === "string" ? p.call_id : undefined,
-            output: p.output,
-            isError: p.is_error === true || p.isError === true,
-            timestamp: ts
-          })
+          break
         }
+        const item = toItem(p, lineNo, ts)
+        if (!item) break
+        items.push(item)
+        if (item.kind === "user" && item.text) collectContext(item.text, contextFiles, skills)
+        if (item.kind === "developer" && item.text) collectSkillCatalog(item.text, skills)
+        break
+      }
+      case "compacted": {
+        const message = typeof p.message === "string" ? p.message.trim() : ""
+        const replacement = Array.isArray(p.replacement_history)
+          ? (p.replacement_history as Array<Record<string, unknown>>).flatMap(
+              (entry) => toItem(entry, lineNo, ts) ?? []
+            )
+          : []
+        const last = requests[requests.length - 1]?.usage
+        compactions.push({
+          line: lineNo,
+          timestamp: ts,
+          summary: message || "compaction (summary encrypted by the provider)",
+          tokensBefore: last ? last.input + last.cacheRead : 0,
+          // rollouts without a replacement history only record the summary
+          items:
+            replacement.length > 0 ? replacement : [{ line: lineNo, timestamp: ts, kind: "compaction", text: message }]
+        })
         break
       }
       // world_state (and anything else) is intentionally ignored
@@ -495,7 +575,7 @@ export function loadSession(path: string): AgentSession {
 
   // ---- derive turns (items within each task_started span) ----
   const turns: Turn[] = []
-  const toolNames = new Set<string>()
+  const toolNames = new Set<string>(advertisedTools)
   for (const item of items) {
     if (item.kind === "tool_call" && item.toolName) toolNames.add(item.toolName)
   }
@@ -530,22 +610,17 @@ export function loadSession(path: string): AgentSession {
         text: typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? ""),
         isError: item.isError
       })
+    } else if (item.kind === "compaction") {
+      /* carried by `summary` */
     } else if (item.kind === "reasoning") {
       blocks.push({ kind: "thinking", text: item.summary || item.text || "" })
     } else {
       blocks.push({ kind: "text", text: item.text ?? "" })
     }
     return {
-      role:
-        item.kind === "developer"
-          ? "developer"
-          : item.kind === "user"
-            ? "user"
-            : item.kind === "assistant"
-              ? "assistant"
-              : item.kind === "tool_call"
-                ? "assistant"
-                : "toolResult",
+      role: ROLE_OF[item.kind],
+      ...(item.kind === "compaction" ? { summary: item.text || "compaction" } : {}),
+      ...(item.kind === "agent" ? { customType: "agent_message" } : {}),
       timestamp: item.timestamp,
       blocks,
       toolCallId: item.toolCallId,
@@ -569,12 +644,7 @@ export function loadSession(path: string): AgentSession {
     const span = turnSpans[ti]
     const userItems = group.filter((g) => g.kind === "user")
     // pick the real prompt: last user message that isn't an AGENTS.md/skill injection
-    const realPrompt =
-      [...userItems]
-        .reverse()
-        .find(
-          (g) => !g.text?.startsWith("# AGENTS.md instructions for") && !g.text?.trimStart().startsWith("<skill>")
-        ) ?? userItems[userItems.length - 1]
+    const realPrompt = [...userItems].reverse().find((g) => !isInjected(g.text)) ?? userItems[userItems.length - 1]
     const userMessage = realPrompt ? itemToMessage(realPrompt) : null
     const turn: Turn = {
       index: ti,
@@ -594,7 +664,7 @@ export function loadSession(path: string): AgentSession {
     }
     // AGENTS.md loaded this turn → surface as event
     for (const item of group) {
-      if (item.kind === "user" && item.text?.startsWith("# AGENTS.md instructions for")) {
+      if (item.kind === "user" && item.text?.startsWith("# AGENTS.md instructions")) {
         turn.events.push({ kind: "custom", timestamp: item.timestamp, detail: "AGENTS.md loaded (inline in session)" })
       }
       if (item.kind === "developer" && item.text?.startsWith("<permissions instructions>")) {
@@ -607,21 +677,39 @@ export function loadSession(path: string): AgentSession {
     }
     turns.push(turn)
   }
+  for (const c of compactions) {
+    const event: SessionEventView = {
+      kind: "compaction",
+      timestamp: c.timestamp,
+      detail: "compaction",
+      summary: c.summary,
+      tokensBefore: c.tokensBefore,
+      entryIndex: c.line
+    }
+    const turn = turns[Math.max(0, turnOfItem(c.line))]
+    if (turn) turn.events.push(event)
+    else events.push(event)
+  }
 
   // ---- assistantCalls + context points (one per token_count) ----
   const assistantCalls: NormalizedMessage[] = []
   const contextPoints: ContextPoint[] = []
   const allItemsByLine = items // already in file order
-  const itemsBefore = (line: number) => allItemsByLine.filter((it) => it.line < line)
+  // history the request saw: everything before it, or what the latest compaction
+  // replaced that with plus everything since
+  const itemsBefore = (line: number): Item[] => {
+    const compaction = compactions.findLast((c) => c.line < line)
+    if (!compaction) return allItemsByLine.filter((it) => it.line < line)
+    return [...compaction.items, ...allItemsByLine.filter((it) => it.line > compaction.line && it.line < line)]
+  }
+  const isOutput = (it: Item): boolean => it.kind === "reasoning" || it.kind === "assistant" || it.kind === "tool_call"
 
   let requestIndex = 0
   let prevRequestLine = 0
   for (const req of requests) {
-    // first output item (reasoning or assistant) after the previous request,
+    // first output item (reasoning, assistant or tool call) after the previous request,
     // within this request's span — never the next request's output
-    const firstOutput = allItemsByLine.find(
-      (it) => it.line > prevRequestLine && it.line <= req.line && (it.kind === "reasoning" || it.kind === "assistant")
-    )
+    const firstOutput = allItemsByLine.find((it) => it.line > prevRequestLine && it.line <= req.line && isOutput(it))
     if (!firstOutput) {
       prevRequestLine = req.line
       continue
@@ -636,14 +724,14 @@ export function loadSession(path: string): AgentSession {
     }
     const modelStr = req.model ?? modelPerTurn.get(turnIndex) ?? null
 
-    // the request's output messages (assistant text + reasoning between firstOutput and req.line)
-    const outItems = allItemsByLine.filter(
-      (it) => it.line >= firstOutput.line && it.line <= req.line && (it.kind === "assistant" || it.kind === "reasoning")
-    )
+    // the request's output messages (assistant text, reasoning, tool calls between firstOutput and req.line)
+    const outItems = allItemsByLine.filter((it) => it.line >= firstOutput.line && it.line <= req.line && isOutput(it))
     const outBlocks: NormalizedMessage["blocks"] = []
     for (const o of outItems) {
       if (o.kind === "reasoning") outBlocks.push({ kind: "thinking", text: o.summary || o.text || "" })
-      else outBlocks.push({ kind: "text", text: o.text ?? "" })
+      else if (o.kind === "tool_call") {
+        outBlocks.push({ kind: "tool_use", toolName: o.toolName, toolCallId: o.toolCallId, input: o.input })
+      } else outBlocks.push({ kind: "text", text: o.text ?? "" })
     }
     const call: NormalizedMessage = {
       role: "assistant",
@@ -701,8 +789,8 @@ export function loadSession(path: string): AgentSession {
       cacheRead: assistantCalls.reduce((s, c) => s + (c.usage?.cacheRead ?? 0), 0),
       cacheWrite: assistantCalls.reduce((s, c) => s + (c.usage?.cacheWrite ?? 0), 0)
     },
-    compactionCount: 0,
-    customTypes: []
+    compactionCount: compactions.length,
+    customTypes: compactions.length ? [{ type: "compaction", count: compactions.length }] : []
   }
 
   const notes = [
@@ -733,6 +821,47 @@ export function loadSession(path: string): AgentSession {
     name: project,
     raw: { items, requests }
   } satisfies AgentSession
+}
+
+const ROLE_OF: Record<ItemKind, NormalizedMessage["role"]> = {
+  developer: "developer",
+  user: "user",
+  assistant: "assistant",
+  reasoning: "assistant",
+  tool_call: "assistant",
+  tool_output: "toolResult",
+  compaction: "compactionSummary",
+  agent: "custom"
+}
+
+/** AGENTS.md and loaded skills arrive as user-role messages. */
+function collectContext(text: string, contextFiles: ContextFile[], skills: CodexParse["skills"]): void {
+  const agents = text.match(/^# AGENTS\.md instructions(?: for (.+))?$/m)
+  if (agents) {
+    const path = agents[1] ?? "AGENTS.md"
+    const content = text
+      .slice(text.indexOf("\n") + 1)
+      .replace(/^\s*<INSTRUCTIONS>\n?/, "")
+      .replace(/\n?<\/INSTRUCTIONS>\s*$/, "")
+      .trim()
+    contextFiles.push({ path, content, global: path.startsWith(codexHome()) })
+  }
+  for (const m of text.matchAll(/<skill>\s*<name>([^<]+)<\/name>(?:[\s\S]*?<path>([^<]+)<\/path>)?/g)) {
+    const name = m[1]!.trim()
+    if (!skills.some((s) => s.name === name)) skills.push({ name, description: "", filePath: m[2]?.trim() ?? "" })
+  }
+}
+
+/** `<skills_instructions>` developer message: `- name: description (file: path)` lines. */
+function collectSkillCatalog(text: string, skills: CodexParse["skills"]): void {
+  const block = text.match(
+    /<skills_instructions>[\s\S]*?^### Available skills\n([\s\S]*?)(?=^###|<\/skills_instructions>)/m
+  )?.[1]
+  if (!block) return
+  for (const m of block.matchAll(/^- ([\w.:-]+): (.*?)(?: \([\w ]+: ([^)]+)\))?$/gm)) {
+    const name = m[1]!
+    if (!skills.some((s) => s.name === name)) skills.push({ name, description: m[2]!, filePath: m[3] ?? "" })
+  }
 }
 
 function num(v: unknown): number {

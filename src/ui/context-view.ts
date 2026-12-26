@@ -78,7 +78,7 @@ export function createContextView(session: AgentSession): ScreenInstance {
 
     body.add(
       new TextRenderable(ctx.renderer, {
-        content: `TOKENS PER REQUEST (input+cacheRead) — max ${fmt(maxCtx)}`,
+        content: `TOKENS PER REQUEST (input + cache) — max ${fmt(maxCtx)}`,
         fg: ctx.theme.toolResult,
         attributes: TextAttributes.BOLD
       })
@@ -226,14 +226,14 @@ export function createContextView(session: AgentSession): ScreenInstance {
 function detailLinesFor(step: RequestStep | undefined): string[] {
   if (!step) return ["(no request selected)"]
   const lines: string[] = []
-  const isFirst = step.isFirst
   lines.push(
-    `request #${step.index} · ctx ${fmt(step.point.contextTokens)} tokens (${isFirst ? "+" : ""}${fmt(step.tokenDelta)}) · ${step.point.contextMessages.length} messages in context`
+    `request #${step.index} · ctx ${fmt(step.point.contextTokens)} tokens (${step.tokenDelta < 0 ? "−" : "+"}${fmt(Math.abs(step.tokenDelta))}) · ${step.point.contextMessages.length} messages in context`
   )
   lines.push(`+${step.added.length} added −${step.pruned.length} pruned  model ${step.point.model ?? "—"}`)
   if (step.compaction) {
     lines.push(`╒ compacted from ${fmt(step.compaction.tokensBefore)} tokens`)
-    if (step.compaction.summary) lines.push(`  summary: ${step.compaction.summary.slice(0, 160)}`)
+    if (step.compaction.summary)
+      lines.push(`  summary: ${step.compaction.summary.replace(/\s+/g, " ").trim().slice(0, 160)}`)
   }
   if (step.compactedAhead) lines.push("  cacheRead=0 (fresh after compaction)")
   return lines
@@ -242,7 +242,13 @@ function detailLinesFor(step: RequestStep | undefined): string[] {
 function messageBody(message: NormalizedMessage): string {
   if (message.summary) return String(message.summary)
   return message.blocks
-    .map((block) => block.text ?? (block.input === undefined ? "" : JSON.stringify(block.input, null, 2)))
+    .map((block) => {
+      if (block.kind === "tool_use") {
+        const input = typeof block.input === "string" ? block.input : JSON.stringify(block.input ?? {}, null, 2)
+        return `tool call: ${block.toolName ?? "tool"} ${input}`
+      }
+      return block.text ?? (block.kind === "image" ? "[image]" : "")
+    })
     .join("\n")
 }
 

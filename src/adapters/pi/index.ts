@@ -142,7 +142,8 @@ function metaFromHeader(
     id: header.id,
     path,
     cwd: header.cwd,
-    project: decodeSlug(slug),
+    // the folder name loses the difference between "-" and "/"
+    project: header.cwd || decodeSlug(slug),
     startedAt: header.timestamp,
     updatedAt: st.mtime.toISOString(),
     sizeBytes: st.size,
@@ -195,11 +196,13 @@ function buildSearchText(meta: SessionMeta, entries: SessionEntry[]): string {
               thinking?: string
               name?: string
               input?: unknown
+              arguments?: unknown
               content?: unknown
             }
             if (cb.type === "text") return cb.text ?? ""
             if (cb.type === "thinking") return cb.thinking ?? cb.text ?? ""
-            if (cb.type === "tool_use") return `tool call: ${cb.name ?? "tool"} ${JSON.stringify(cb.input ?? "")}`
+            if (cb.type === "toolCall" || cb.type === "tool_use")
+              return `tool call: ${cb.name ?? "tool"} ${JSON.stringify(cb.arguments ?? cb.input ?? "")}`
             if (cb.type === "tool_result") {
               const inner = Array.isArray(cb.content)
                 ? (cb.content as Array<{ text?: string }>).map((x) => x.text ?? "").join("\n")
@@ -237,6 +240,7 @@ function summarizeEntries(entries: SessionEntry[]) {
   let assistantMessages = 0
   let toolResults = 0
   let compactionCount = 0
+  let name: string | undefined
   let model: string | undefined
   let thinkingLevel: string | undefined
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
@@ -257,12 +261,15 @@ function summarizeEntries(entries: SessionEntry[]) {
           tokens.cacheRead += u.cacheRead ?? 0
           tokens.cacheWrite += u.cacheWrite ?? 0
         }
+        if (typeof entry.message.thinkingLevel === "string") thinkingLevel = entry.message.thinkingLevel
         if (entry.message.model) model = `${entry.message.provider ?? ""}/${entry.message.model}`
       } else if (role === "toolResult") toolResults++
     } else if (entry.type === "model_change") {
       model = `${entry.provider}/${entry.modelId}`
     } else if (entry.type === "thinking_level_change") {
       thinkingLevel = entry.thinkingLevel
+    } else if (entry.type === "session_info") {
+      name = entry.name?.trim() || undefined
     } else if (entry.type === "compaction") {
       compactionCount++
     } else if (entry.type === "custom") {
@@ -275,6 +282,7 @@ function summarizeEntries(entries: SessionEntry[]) {
     assistantMessages,
     toolResults,
     compactionCount,
+    ...(name ? { name } : {}),
     model,
     thinkingLevel,
     tokens,
@@ -329,7 +337,7 @@ function blockView(block: { type?: string; [k: string]: unknown }): ContentBlock
   }
 }
 
-function messageBlocks(message: AgentMessage): ContentBlockView[] {
+export function messageBlocks(message: AgentMessage): ContentBlockView[] {
   const content = message.content
   if (typeof content === "string") return [{ kind: "text", text: content }]
   if (!Array.isArray(content)) return []
@@ -426,14 +434,19 @@ export function loadSession(path: string): PiSession {
       const ts = entryTimestamp(entry, msg)
       const norm = toNormalizedMessage(entry as SessionMessageEntryLike)
       if (msg.role === "user") {
-        if (currentTurn) currentTurn.entryEnd = entry._index
+        // entries written before the first prompt (model, thinking level) belong to its turn
+        const lead = currentTurn as Turn | null
+        const leadEvents: SessionEventView[] =
+          lead && !lead.userMessage && lead.assistantCalls.length === 0 ? lead.events : []
+        if (lead && lead.events === leadEvents) turns.pop()
+        else if (lead) lead.entryEnd = entry._index
         currentTurn = {
           index: turns.length,
           timestamp: ts,
           userMessage: norm,
           assistantCalls: [],
           toolResults: [],
-          events: [],
+          events: leadEvents,
           usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
           model: currentModel,
           thinkingLevel: currentThinking,
@@ -443,6 +456,10 @@ export function loadSession(path: string): PiSession {
         turns.push(currentTurn)
       } else if (msg.role === "assistant") {
         const turn = ensureTurn(ts)
+        if (typeof msg.thinkingLevel === "string") {
+          currentThinking = msg.thinkingLevel
+          turn.thinkingLevel = currentThinking
+        }
         turn.assistantCalls.push(norm)
         if (norm.usage) {
           turn.usage.input += norm.usage.input
@@ -512,7 +529,8 @@ export function loadSession(path: string): PiSession {
         timestamp: ts,
         detail: `compacted ${entry.tokensBefore} tokens → summary`,
         summary: entry.summary,
-        tokensBefore: entry.tokensBefore
+        tokensBefore: entry.tokensBefore,
+        entryIndex: entry._index
       })
       turn.entryEnd = entry._index
     } else if (entry.type === "custom") {
@@ -583,9 +601,8 @@ export function loadSession(path: string): PiSession {
   meta.model = currentModel ?? meta.model
   meta.thinkingLevel = currentThinking ?? meta.thinkingLevel
 
-  // Precompute the reconstruction once, so every UI screen is adapter-agnostic.
-  // systemPrompt + contextFiles are rebuilt from *current* AGENTS.md files
-  // (Pi does not snapshot them) — see context.ts notes.
+  // Computed once, so every UI screen is adapter-agnostic: the prompt Pi stored,
+  // or for older sessions one rebuilt from *current* AGENTS.md files (context.ts).
   const contextInfo = buildSessionContextInfo(entries, meta.cwd)
   const contextPoints = buildContextPoints(entries, assistantCalls, turns)
 

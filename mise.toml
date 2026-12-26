@@ -1,4 +1,4 @@
 [tools]
-aube = { version = "latest", workflow = ["release-plz.yml@refs/heads/main", "release.yml@refs/heads/main"] }
-bun = "1.4.3"
+aube = "latest"
+bun = "latest"
 node = "26"

@@ -24,10 +24,11 @@
  * the user's data is never written or checkpointed.
  */
 import { Database } from "bun:sqlite"
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { copyDatabasePrivately } from "../../engine/private-fs.ts"
 
 /** VS Code user-data dir qualities to scan (Insiders first: newest data). */
 const QUALITIES = ["Code - Insiders", "Code", "Code - OSS", "VSCodium"]
@@ -179,7 +180,7 @@ let openDbPath: string | null = null
 
 /**
  * Open session-store.db strictly read-only. Falls back to copying
- * db + -wal + -shm into /tmp/opencode/ when the live WAL db rejects a
+ * db + -wal + -shm into an owner-only dir when the live WAL db rejects a
  * read-only connection (never modifies the user's data).
  */
 function openReadonly(path: string): Database | null {
@@ -191,14 +192,7 @@ function openReadonly(path: string): Database | null {
     /* fall through to the copy */
   }
   try {
-    const dir = "/tmp/opencode/vscode-db"
-    mkdirSync(dir, { recursive: true })
-    const copy = join(dir, `session-store-${process.pid}.db`)
-    copyFileSync(path, copy)
-    for (const suffix of ["-wal", "-shm"]) {
-      if (existsSync(path + suffix)) copyFileSync(path + suffix, copy + suffix)
-    }
-    const d = new Database(copy, { readonly: true })
+    const d = new Database(copyDatabasePrivately(path).path, { readonly: true })
     d.query("SELECT 1").get()
     return d
   } catch {

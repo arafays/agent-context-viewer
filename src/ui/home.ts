@@ -32,7 +32,7 @@ export function groupByProject(sessions: SessionMeta[]): Array<{
     .map(([project, ss]) => ({
       project,
       count: ss.length,
-      totalTokens: ss.reduce((a, b) => a + b.tokens.input + b.tokens.cacheRead, 0),
+      totalTokens: ss.reduce((a, b) => a + b.tokens.input + b.tokens.cacheRead + b.tokens.cacheWrite, 0),
       lastActive: ss.reduce((latest, s) => (s.updatedAt > latest ? s.updatedAt : latest), ""),
       sessions: ss
     }))
@@ -214,7 +214,7 @@ export function createHome(initialTool: AgentTool = "pi"): ScreenInstance {
         ["move", "j/k"],
         ["search", "/"],
         ["open", "Enter"],
-        ["tool", "Tab/g/G"],
+        ["tool", "Tab/Shift+Tab"],
         ["quit", "q"],
         ["help", "?"],
         ["quit app", "Q"]
@@ -243,7 +243,7 @@ export function createHome(initialTool: AgentTool = "pi"): ScreenInstance {
     } else if (key.name === "return") {
       openSelection(ctx)
     } else if (key.name === "tab") {
-      selectTool(1)
+      selectTool(key.shift ? -1 : 1)
     } else if (key.name === "g" && !key.shift && !key.ctrl) {
       selectTool(-1)
     } else if (key.name === "g" && key.shift && !key.ctrl) {

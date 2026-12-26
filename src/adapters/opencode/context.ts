@@ -2,8 +2,7 @@
  * opencode system-prompt reconstruction from local evidence.
  *
  * How opencode actually assembles a prompt (verified against the installed
- * opencode v2.0.16 binary and the source checkout at
- * ~/.local/share/opencode/repos/github.com/anomalyco/opencode@v2):
+ * opencode v2.5.1 binary and the sst/opencode v2.5.1 tag):
  *
  *  - `packages/core/src/session/model-request.ts` (`baseTranscript`, ~L83-95)
  *    sends TWO system blocks, in this order:
@@ -19,16 +18,14 @@
  *      2. `InstructionState.initial(...)` — the epoch baseline stored in
  *         `instruction_state.initial_values` (key → blob hash), rendered through
  *         `Instructions.renderInitial` (`instructions/index.ts:161-169`) with the
- *         sources built by `SessionContext.select` (`session/context.ts:144-152`):
- *           builtins(core/environment, core/date) → core/codemode →
- *           core/instructions → core/skill-guidance → core/reference-guidance →
- *           core/mcp-guidance → api/* entries (key-ascending).
+ *         sources in INSTRUCTION_ORDER, then api/* entries (key-ascending), then
+ *         the agent; sessions from before 2.4 use LEGACY_INSTRUCTION_ORDER.
  *         Source parts join with "\n\n"; blob values are raw JSON text
  *         (`instruction_blob.value`), so the render is byte-exact.
  *
  * This module therefore has two modes:
  *   - EXACT (an `instruction_state` row exists): block 2 is rendered from the
- *     stored blobs, block 1 from embedded byte-verified assets
+ *     stored blobs, block 1 from embedded assets copied from that tag
  *     (prompt-assets.ts) with the tool set approximated.
  *   - RECONSTRUCTED (no row — opencode ≤ 1.x never persisted instructions):
  *     same two-block shape, block 1 is today's base prompt/reference asset and
@@ -53,7 +50,7 @@ import {
 } from "./prompt-assets.ts"
 
 /** opencode release whose prompt assets are embedded (see prompt-assets.ts). */
-const ASSET_VERSION = "2.0.16"
+const ASSET_VERSION = "2.5.1"
 
 /** Tools a stock opencode v2 snapshot advertises (packages/core/src/tool/plugin/*.ts). */
 export const DEFAULT_TOOLS = [
@@ -198,8 +195,23 @@ export function loadInstructionState(db: Database, sessionID: string): Instructi
 // instruction renderers — byte-exact copies of the opencode source renderers
 // ---------------------------------------------------------------------------
 
-/** Fixed source order (`session/context.ts:144-152`); absent keys are skipped. */
+/** Source order in `session/context.ts` (v2.5.1); absent keys are skipped. */
 const INSTRUCTION_ORDER = [
+  "core/codemode",
+  "core/codemode-agents",
+  "core/mcp-guidance",
+  "core/reference-guidance",
+  "core/skill-guidance",
+  "core/machines/v2",
+  "core/instructions",
+  "core/date",
+  "core/environment",
+  "core/cwd-instructions",
+  "core/secrets"
+]
+
+/** Source order before the prompt-cache reordering (verified in v2.0.16). */
+const LEGACY_INSTRUCTION_ORDER = [
   "core/environment",
   "core/date",
   "core/codemode",
@@ -207,7 +219,10 @@ const INSTRUCTION_ORDER = [
   "core/skill-guidance",
   "core/reference-guidance",
   "core/mcp-guidance"
-] as const
+]
+
+/** Rendered after everything else, `api/*` entries included. */
+const AGENT_KEY = "core/agent"
 
 /** `search({ ... })` signature embedded in the code-mode prompt (ground truth: a persisted `instructions` notice). */
 const SEARCH_SIGNATURE = `search({
@@ -382,7 +397,47 @@ function renderMcp(raw: string): string | null {
   return lines.join("\n")
 }
 
-/** codemode/instructions.ts render() — catalog is the stored `Summary` shape. */
+/** codemode/instructions.ts render() for the v2.5.1 `Summary` shape (`{total, namespaces: [{tools, entries}]}`). */
+function renderCodeModeTools(total: number, namespaces: unknown[]): string | null {
+  if (total === 0) return NO_CODE_MODE_TOOLS
+  let complete = true
+  const listing: string[] = []
+  for (const namespace of namespaces) {
+    if (typeof namespace !== "object" || namespace === null) return null
+    const ns = namespace as { name?: unknown; description?: unknown; tools?: unknown; entries?: unknown }
+    if (typeof ns.name !== "string" || !Array.isArray(ns.tools) || !Array.isArray(ns.entries)) return null
+    const shown = ns.entries.length
+    if (shown !== ns.tools.length) complete = false
+    const count = ns.tools.length === 1 ? "1 tool" : `${ns.tools.length} tools`
+    const label = shown === ns.tools.length ? count : shown === 0 ? `${count}, none shown` : `${count}, ${shown} shown`
+    listing.push(`- ${ns.name} (${label})${typeof ns.description === "string" ? ` // ${ns.description}` : ""}`)
+    for (const entry of ns.entries) {
+      const line = (entry as { line?: unknown } | null)?.line
+      if (typeof line !== "string") return null
+      listing.push(line)
+    }
+  }
+  return `# Code Mode
+
+The tools listed below${complete ? "" : ", and `search`,"} cannot be called directly: they only work as JavaScript inside the \`execute\` tool. Every other tool you have is a normal tool call: call it directly, never inside \`execute\`.
+
+${
+  complete
+    ? "The catalog is complete. Do not guess tool names."
+    : `The catalog is partial. Before calling a tool that is not listed below, find it with the global \`search(...)\` function. Do not guess tool names. Each result's \`path\` is the complete call expression: write it out as code, for example \`await tools.ns.tool_name({ ... })\`. Do not use it as a key such as \`tools[path]\`.
+
+- ${SEARCH_SIGNATURE.replace("search({", "search(query: string | {")}`
+}
+
+## Code Mode tools (call only inside \`execute\`)
+
+${listing.join("\n")}`
+}
+
+const NO_CODE_MODE_TOOLS =
+  "No Code Mode tools are currently available. Later Code Mode catalog updates may add or remove tools. Do not call `execute` unless there is at least one available Code Mode tool."
+
+/** codemode/instructions.ts render() — catalog is the stored `Summary` shape (< 2.4). */
 function renderCodeMode(raw: string): string | null {
   let catalog: {
     total?: unknown
@@ -397,9 +452,11 @@ function renderCodeMode(raw: string): string | null {
   const total = catalog.total
   const shown = catalog.shown
   const namespaces = catalog.namespaces
-  if (typeof total !== "number" || typeof shown !== "number" || !Array.isArray(namespaces)) return null
+  if (typeof total !== "number" || !Array.isArray(namespaces)) return null
+  // opencode ≥ 2.4 stores each namespace's full `tools` list instead of counters
+  if (typeof shown !== "number") return renderCodeModeTools(total, namespaces)
   if (total === 0) {
-    return "No Code Mode tools are currently available. Later Code Mode catalog updates may add or remove tools. Do not call `execute` unless there is at least one available Code Mode tool."
+    return NO_CODE_MODE_TOOLS
   }
 
   const hasMoreTools = shown < total
@@ -463,8 +520,59 @@ function renderContextEntry(key: string, raw: string): string | null {
   return [`<context key="${key}">`, text, "</context>"].join("\n")
 }
 
+/** machine/instructions.ts render() */
+function renderMachines(raw: string): string | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(parsed)) return null
+  const named = (availability: string): string[] =>
+    (parsed as Array<{ name?: unknown; availability?: unknown } | null>).flatMap((entry) =>
+      entry?.availability === availability && typeof entry.name === "string" ? [entry.name] : []
+    )
+  const usable = named("usable")
+  const blocked = named("needs-you")
+  const lines: string[] = []
+  if (usable.length > 0) {
+    lines.push(
+      `Other machines are available: ${usable.join(", ")}.`,
+      `Name one in a path, as in ${usable[0]}:/work/file, for the read, write, edit and patch tools, and as the shell tool's workdir to run a command there. Only these listed machines can be named in paths; use the shell tool (such as ssh) for any other host. A machine path is absolute or starts with ~/ for that machine's home. grep and glob cannot search another machine; run a search command there with the shell tool instead. A machine may be offline; the tool says so when it is.`
+    )
+  }
+  if (blocked.length > 0) {
+    lines.push(`These machines can't be used until someone acts on that machine or this server: ${blocked.join(", ")}.`)
+  }
+  return lines.join("\n")
+}
+
+/** session/cwd-instructions.ts — one file, or a list of files. */
+function renderCwdInstructions(raw: string): string | null {
+  return renderInstructionFiles(raw.trimStart().startsWith("[") ? raw : `[${raw}]`)
+}
+
+/** instructions/agent.ts — the stored value carries the text sent while the agent is selected. */
+function renderAgentInstructions(raw: string): string | null {
+  try {
+    const active = (JSON.parse(raw) as { active?: unknown } | null)?.active
+    return typeof active === "string" ? active : null
+  } catch {
+    return null
+  }
+}
+
 function renderInstructionKey(key: string, raw: string): string | null {
   switch (key) {
+    case "core/codemode-agents":
+      return decodeInstructionString(raw)
+    case "core/machines/v2":
+      return renderMachines(raw)
+    case "core/cwd-instructions":
+      return renderCwdInstructions(raw)
+    case AGENT_KEY:
+      return renderAgentInstructions(raw)
     case "core/environment":
       return renderEnvironment(raw)
     case "core/date":
@@ -484,18 +592,28 @@ function renderInstructionKey(key: string, raw: string): string | null {
   }
 }
 
+/** opencode < 2.4 put environment/date first; an unknown version is treated as current. */
+function usesLegacyOrder(version: string | null): boolean {
+  const m = version?.match(/^v?(\d+)\.(\d+)/)
+  if (!m) return false
+  const major = Number(m[1])
+  return major < 2 || (major === 2 && Number(m[2]) < 4)
+}
+
 /**
  * `Instructions.renderInitial`: source order first, then key-ascending `api/*`
  * entries; unknown stored keys are reported (opencode only renders keys it has
  * a source for, so they never reached the model either).
  */
-function renderInitialBlock(evidence: InstructionEvidence, notes: string[]): string {
-  const order = new Set<string>(INSTRUCTION_ORDER)
+function renderInitialBlock(evidence: InstructionEvidence, version: string | null, notes: string[]): string {
+  const sourceOrder = usesLegacyOrder(version) ? LEGACY_INSTRUCTION_ORDER : INSTRUCTION_ORDER
+  const order = new Set<string>([...INSTRUCTION_ORDER, AGENT_KEY])
   const keys = [
-    ...INSTRUCTION_ORDER.filter((key) => evidence.values[key] !== undefined),
+    ...sourceOrder.filter((key) => evidence.values[key] !== undefined),
     ...Object.keys(evidence.values)
       .filter((key) => key.startsWith("api/") && !order.has(key))
-      .sort()
+      .sort(),
+    ...(evidence.values[AGENT_KEY] === undefined ? [] : [AGENT_KEY])
   ]
   const parts: string[] = []
   for (const key of keys) {
@@ -533,36 +651,17 @@ interface ModelAsset {
   mode: "override" | "append"
 }
 
+const GPT_6_2 = ["gpt-6.2", "gpt-6-2", "gpt-62", "gpt-latest", "gpt-sol-latest", "gpt-astra-latest", "gpt-terra-latest"]
+
 /** `plugin/optimize.ts` matchers, in plugin order. */
 function modelAssetFor(modelID: string): ModelAsset | null {
   const id = modelID.toLowerCase()
-  if (id.includes("gpt")) return { key: id.includes("gpt-6") ? "gptAstra" : "gpt", mode: "override" }
+  if (GPT_6_2.some((prefix) => id.includes(prefix))) return { key: "gpt62", mode: "override" }
+  if (id.includes("gpt")) return { key: id.includes("astra") ? "gptAstra" : "gpt", mode: "override" }
   if (id.includes("claude")) return { key: "anthropic", mode: "append" }
-  if (id.includes("kimi")) return { key: "kimi", mode: "override" }
   if (id.includes("trinity")) return { key: "trinity", mode: "override" }
-  if (id.includes("muse")) return { key: "meta", mode: "override" }
+  if (id.includes("muse")) return { key: "meta", mode: "append" }
   return null
-}
-
-/** models.dev catalog from the `kv` table (MetaPlugin substitutes `{{MODEL_NAME}}`). */
-let modelCatalog: Record<string, { models?: Record<string, { name?: unknown }> }> | null = null
-
-function loadModelName(db: Database, providerID: string, id: string): string {
-  if (modelCatalog === null) {
-    try {
-      const row = db.query(`SELECT value FROM kv WHERE key = 'models-dev:catalog'`).get() as { value: string } | null
-      if (row) {
-        const parsed = JSON.parse(row.value) as { body?: unknown }
-        const body = typeof parsed.body === "string" ? (JSON.parse(parsed.body) as unknown) : parsed.body
-        modelCatalog = (body ?? {}) as Record<string, { models?: Record<string, { name?: unknown }> }>
-      }
-    } catch {
-      modelCatalog = {}
-    }
-  }
-  const name = modelCatalog?.[providerID]?.models?.[id]?.name
-  // `Model.Info.default` falls back to the id itself (packages/schema/src/model.ts).
-  return typeof name === "string" && name.length > 0 ? name : id
 }
 
 /** Built-in agents with a hardcoded system prompt (`plugin/agent.ts`). */
@@ -694,7 +793,7 @@ function buildBlockOne(input: OpencodeContextInput, guidanceTools: ReadonlySet<s
   const guided = guidanceToolsInEffect(guidanceTools)
   let text = renderToolGuidance(BASE_PROMPT, guidanceTools)
   notes.push(
-    `block 1: opencode base prompt (${BASE_PROMPT.length} chars, embedded from packages/core/src/session/runner/prompt/system.txt, byte-verified against the installed v${ASSET_VERSION} binary) with ${OPENCODE_PLACEHOLDER} substituted for: ${guided.length > 0 ? guided.join(", ") : "none"}`
+    `block 1: opencode base prompt (${BASE_PROMPT.length} chars, embedded from packages/core/src/session/runner/prompt/system.txt, verbatim from the v${ASSET_VERSION} source) with ${OPENCODE_PLACEHOLDER} substituted for: ${guided.length > 0 ? guided.join(", ") : "none"}`
   )
   notes.push(
     `tool set for guidance = observed tools ∪ opencode v${ASSET_VERSION} defaults (${DEFAULT_TOOLS.join(", ")}); tools hidden by session permissions would over-approximate`
@@ -702,13 +801,7 @@ function buildBlockOne(input: OpencodeContextInput, guidanceTools: ReadonlySet<s
 
   const asset = input.model ? modelAssetFor(input.model.id) : null
   if (asset && input.model) {
-    let template: string = MODEL_PROMPTS[asset.key]
-    if (asset.key === "meta") {
-      const name = loadModelName(input.db, input.model.providerID, input.model.id)
-      template = template.replaceAll("{{MODEL_NAME}}", name)
-      notes.push(`model display name for {{MODEL_NAME}}: "${name}" (models.dev catalog in the opencode kv table)`)
-    }
-    const rendered = renderToolGuidance(template, guidanceTools)
+    const rendered = renderToolGuidance(MODEL_PROMPTS[asset.key], guidanceTools)
     text = asset.mode === "append" ? `${text}\n\n${rendered}` : rendered
     notes.push(
       `model-family prompt: ${asset.key} asset ${asset.mode === "append" ? "appended to" : "replaces"} the base prompt (plugin/optimize.ts, mode "${asset.mode}", matched model id "${input.model.id}")`
@@ -948,7 +1041,7 @@ export function buildOpencodeContextInfo(input: OpencodeContextInput): SessionCo
   }
 
   if (evidence) {
-    const blockTwo = renderInitialBlock(evidence, notes)
+    const blockTwo = renderInitialBlock(evidence, input.version, notes)
     systemPrompt = [blockOne.text, blockTwo].filter((part) => part.length > 0).join("\n\n")
 
     notes.push(
@@ -1029,7 +1122,7 @@ export function buildOpencodeContextInfo(input: OpencodeContextInput): SessionCo
       `no instruction evidence: this session has no \`instruction_state\` row (opencode ${input.version ? `v${input.version}` : "≤1.x"} predates or skipped prompt persistence) — the prompt below is reconstructed at view time`
     )
     notes.push(
-      `block 1 text is opencode v${ASSET_VERSION}'s prompt assets (byte-verified against the installed binary); the prompt that actually ran is not recoverable`
+      `block 1 text is opencode v${ASSET_VERSION}'s prompt assets (verbatim from its source); the prompt that actually ran is not recoverable`
     )
     notes.push(
       `block 2 reuses opencode's own renderers against local state: AGENTS.md/CLAUDE.md and skills are as of today, the date line is the session's start date`

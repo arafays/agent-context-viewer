@@ -612,7 +612,7 @@ export function loadSession(meta: SessionMeta): AgentSession {
       const useBlock: ContentBlockView = {
         kind: "tool_use",
         toolName,
-        input: parseToolField(tool.rawArgs ?? tool.params)
+        input: parseToolField(tool.rawArgs?.trim() ? tool.rawArgs : tool.params)
       }
       if (callId) useBlock.toolCallId = callId
       pendingCall.blocks.push(useBlock)

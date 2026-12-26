@@ -27,22 +27,30 @@ export interface RequestStep {
   compactedAhead: boolean
 }
 
-/** Stable identity for prefix-matching two context message lists. */
+/** Stable identity for matching messages between two contexts. */
 function messageIdentity(m: NormalizedMessage): string {
   const text = m.blocks
     .filter((b) => b.kind === "text" || b.kind === "thinking" || b.kind === "reasoning")
     .map((b) => b.text ?? "")
     .join("\n")
     .trim()
-  return `${m.role}|${m.toolName ?? ""}|${m.toolCallId ?? ""}|${text.slice(0, 200)}`
+  const calls = m.blocks.flatMap((b) => (b.kind === "tool_use" ? [b.toolCallId ?? b.toolName ?? ""] : [])).join(",")
+  return `${m.role}|${m.toolName ?? ""}|${m.toolCallId ?? ""}|${calls}|${(m.summary ?? text).slice(0, 200)}`
 }
 
-function commonPrefixLen(before: NormalizedMessage[], after: NormalizedMessage[]): number {
-  let i = 0
-  while (i < before.length && i < after.length && messageIdentity(before[i]!) === messageIdentity(after[i]!)) {
-    i++
+/** Messages of `list` that `other` does not hold; ones kept across a compaction count as held. */
+function messagesMissingFrom(other: NormalizedMessage[], list: NormalizedMessage[]): NormalizedMessage[] {
+  const held = new Map<string, number>()
+  for (const m of other) {
+    const id = messageIdentity(m)
+    held.set(id, (held.get(id) ?? 0) + 1)
   }
-  return i
+  return list.filter((m) => {
+    const id = messageIdentity(m)
+    const count = held.get(id) ?? 0
+    if (count > 0) held.set(id, count - 1)
+    return count === 0
+  })
 }
 
 /**
@@ -59,9 +67,8 @@ export function buildRequestSteps(points: ContextPoint[], compactions: Compactio
     let added: NormalizedMessage[] = []
     let pruned: NormalizedMessage[] = []
     if (prev) {
-      const prefix = commonPrefixLen(prev.contextMessages, point.contextMessages)
-      added = point.contextMessages.slice(prefix)
-      pruned = prev.contextMessages.slice(prefix)
+      added = messagesMissingFrom(prev.contextMessages, point.contextMessages)
+      pruned = messagesMissingFrom(point.contextMessages, prev.contextMessages)
     } else {
       added = point.contextMessages
     }
@@ -92,9 +99,12 @@ export function buildRequestSteps(points: ContextPoint[], compactions: Compactio
   return steps
 }
 
-/** The entry index of the request's before-state (used to place compactions). */
+/**
+ * The latest entry in the request's before-state (used to place compactions).
+ * Not simply the last message: a compaction can keep older messages after its summary.
+ */
 function pointEntryIndex(p: ContextPoint): number {
-  return p.contextMessages.length > 0 ? (p.contextMessages[p.contextMessages.length - 1]?.entryIndex ?? -1) : -1
+  return p.contextMessages.reduce((max, m) => Math.max(max, m.entryIndex), -1)
 }
 
 export interface CurveBar {

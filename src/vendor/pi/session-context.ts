@@ -1,7 +1,7 @@
 /**
- * Vendored from @earendil-works/pi-coding-agent 0.87.1 `dist/core/session-manager.js` (MIT).
+ * Vendored from @earendil-works/pi-coding-agent 1.12.0 `dist/core/session-manager.js` (MIT).
  * Pure functions only (no SessionManager class / I/O side effects beyond reading a file).
- * Verified line-by-line against 0.87.1 dist (.js runtime + .d.ts types).
+ * Verified line-by-line against 1.12.0 dist (.js runtime + .d.ts types).
  *
  * Deliberate omission: dist `loadEntriesFromFile()` ends with an `appendFileSync`
  * repair that rewrites a session file when its last line lacks a trailing newline.
@@ -244,7 +244,9 @@ export function buildContextEntries(
       contextEntries.push(entry)
     }
   }
-  contextEntries.push(...path.slice(compactionIdx + 1))
+  for (let i = compactionIdx + 1; i < path.length; i++) {
+    contextEntries.push(path[i]!)
+  }
   return contextEntries
 }
 
@@ -253,7 +255,7 @@ export function buildContextEntries(
  * If leafId is provided, walks from that entry to root.
  * Handles compaction and branch summaries along the path.
  */
-function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
+export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
   const messages = sessionEntryToContextMessages(entry)
   if (!edit) return messages
   const replacement = edit.replacement
@@ -341,16 +343,18 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
     while (true) {
       const bytesRead = readSync(fd, buffer, 0, buffer.length, null)
       if (bytesRead === 0) break
-      pending += decoder.write(buffer.subarray(0, bytesRead))
+      const text = decoder.write(buffer.subarray(0, bytesRead))
+      // Only the new text is scanned, so a line longer than the read buffer is not rescanned per read.
       let lineStart = 0
-      let newlineIndex = pending.indexOf("\n", lineStart)
+      let newlineIndex = text.indexOf("\n", lineStart)
       while (newlineIndex !== -1) {
-        const entry = parseSessionEntryLine(pending.slice(lineStart, newlineIndex))
+        const entry = parseSessionEntryLine(pending + text.slice(lineStart, newlineIndex))
         if (entry) entries.push(entry)
+        pending = ""
         lineStart = newlineIndex + 1
-        newlineIndex = pending.indexOf("\n", lineStart)
+        newlineIndex = text.indexOf("\n", lineStart)
       }
-      pending = pending.slice(lineStart)
+      pending += text.slice(lineStart)
     }
     pending += decoder.end()
     const finalEntry = parseSessionEntryLine(pending)

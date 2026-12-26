@@ -2,7 +2,7 @@
  * Pi prompt *inputs* that live outside the session file: project/user trust,
  * SYSTEM.md / APPEND_SYSTEM.md, and the skill set pi would have loaded.
  *
- * Mirrors pi 0.87.1's *precedence* order, not insertion order —
+ * Mirrors pi's *precedence* order, not insertion order —
  * `resourcePrecedenceRank` (dist/core/package-manager.js) sorts resolved skill
  * paths so that "first wins" dedupe picks what pi picks:
  *  0. settings.json `skills` entries  (project `<cwd>/.pi`, trusted only)

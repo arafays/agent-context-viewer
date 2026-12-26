@@ -36,7 +36,7 @@ const HELP_ROWS: Array<[string, string]> = [
   ["move / scroll", "j/k, ↑/↓, PgUp/PgDn"],
   ["fuzzy search", "/"],
   ["open / select", "Enter"],
-  ["switch tool", "Tab / g / G"],
+  ["switch tool", "Tab / Shift+Tab, G / g"],
   ["context view", "c"],
   ["system prompt", "s"],
   ["context files", "f"],
@@ -269,6 +269,8 @@ export function createApp(renderer: CliRenderer): void {
   }
 
   function render(): void {
+    // discovery and search timers can still fire after quit
+    if (renderer.isDestroyed) return
     const cols = renderer.width
     const rows = renderer.height
     root.width = cols

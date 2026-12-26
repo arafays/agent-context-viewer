@@ -1,16 +1,14 @@
 /**
- * Vendored from @earendil-works/pi-coding-agent 0.87.1 `dist/utils/paths.js` (MIT).
+ * Vendored from @earendil-works/pi-coding-agent 1.12.0 `dist/utils/paths.js` (MIT).
  * Only the helpers used by the vendored session/context code; verified line-by-line
- * against 0.87.1 dist (.js runtime + .d.ts types). See NOTE.md.
+ * against 1.12.0 dist (.js runtime + .d.ts types). See NOTE.md.
  * Not ported (unused by vendored code): getFileRevision, isLocalPath,
- * getCwdRelativePath, formatPathRelativeToCwdOrAbsolute, markPathIgnoredByCloudSync.
+ * shortenHomePath, getCwdRelativePath, formatPathRelativeToCwdOrAbsolute, markPathIgnoredByCloudSync.
  */
 import { realpathSync } from "node:fs"
 import { homedir } from "node:os"
-import { isAbsolute, join, resolve as nodeResolvePath } from "node:path"
+import { isAbsolute, join, resolve as nodeResolvePath, posix, win32 } from "node:path"
 import { fileURLToPath } from "node:url"
-
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g
 
 export interface PathInputOptions {
   /** Trim leading/trailing whitespace before normalization. */
@@ -19,10 +17,6 @@ export interface PathInputOptions {
   expandTilde?: boolean
   /** Home directory used for `~` expansion. Defaults to `os.homedir()`. */
   homeDir?: string
-  /** Strip a leading `@`, used for CLI @file paths. */
-  stripAtPrefix?: boolean
-  /** Normalize unicode space variants to regular spaces. */
-  normalizeUnicodeSpaces?: boolean
 }
 
 /**
@@ -39,6 +33,38 @@ export function canonicalizePath(path: string): string {
   }
 }
 
+/**
+ * Key for comparing filesystem paths: the resolved absolute path, case-folded
+ * on Windows because Windows paths are case-insensitive.
+ * Does not touch the filesystem; call `canonicalizePath` first when symlinks
+ * must compare equal. Use only for comparison, never for display or
+ * filesystem access.
+ */
+export function getPathComparisonKey(path: string): string {
+  const pathApi = getPlatformPathApi()
+  const resolvedPath = pathApi.resolve(path)
+  return pathApi === win32 ? resolvedPath.toLowerCase() : resolvedPath
+}
+
+function getPlatformPathApi(): typeof win32 {
+  return process.platform === "win32" ? win32 : posix
+}
+
+/** True when both paths name the same location (see `getPathComparisonKey`). */
+export function pathsEqual(left: string, right: string): boolean {
+  return getPathComparisonKey(left) === getPathComparisonKey(right)
+}
+
+/** True when `child` is `parent` or inside it (see `getPathComparisonKey`). */
+export function isPathWithin(parent: string, child: string): boolean {
+  const parentKey = getPathComparisonKey(parent)
+  const childKey = getPathComparisonKey(child)
+  if (childKey === parentKey) return true
+  // Filesystem roots already end with a separator.
+  const pathSep = getPlatformPathApi().sep
+  return childKey.startsWith(parentKey.endsWith(pathSep) ? parentKey : `${parentKey}${pathSep}`)
+}
+
 /** Convert Git Bash, MSYS, Cygwin, and WSL drive paths to a form native Windows APIs accept. */
 export function normalizeWindowsShellPath(filePath: string): string {
   if (!filePath.startsWith("/") || filePath.startsWith("//") || filePath.includes("\\")) return filePath
@@ -52,12 +78,6 @@ export function normalizeWindowsShellPath(filePath: string): string {
 
 export function normalizePath(input: string, options: PathInputOptions = {}): string {
   let normalized = options.trim ? input.trim() : input
-  if (options.normalizeUnicodeSpaces) {
-    normalized = normalized.replace(UNICODE_SPACES, " ")
-  }
-  if (options.stripAtPrefix && normalized.startsWith("@")) {
-    normalized = normalized.slice(1)
-  }
   if (process.platform === "win32") {
     normalized = normalizeWindowsShellPath(normalized)
   }

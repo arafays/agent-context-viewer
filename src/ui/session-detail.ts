@@ -11,7 +11,8 @@ import type {
   ContentBlockView,
   NormalizedMessage,
   SessionEventView,
-  SessionMeta
+  SessionMeta,
+  Turn
 } from "../adapters/types.ts"
 import { type Line, renderHeader, renderKeyHint, renderLines } from "./framework.ts"
 import { createReader, type ReaderContent } from "./reader.ts"
@@ -159,7 +160,11 @@ export function createSessionDetail(
       const model = turn.model ?? "—"
       const mode = turn.thinkingLevel ? ` · think:${turn.thinkingLevel}` : ""
       const reqs = turn.assistantCalls.length
-      const ctxTokens = turn.usage.input + turn.usage.cacheRead
+      // context size at the turn's last request; turn.usage sums every request
+      const sizes = turn.assistantCalls.map((call) =>
+        call.usage ? call.usage.input + call.usage.cacheRead + call.usage.cacheWrite : 0
+      )
+      const ctxTokens = sizes.findLast((size) => size > 0) ?? 0
       tag(
         `turn ${turn.index} · ${model}${mode} · ${reqs} req${reqs !== 1 ? "s" : ""} · ctx ${fmt(ctxTokens)}`,
         c.system,
@@ -176,6 +181,24 @@ export function createSessionDetail(
       // user prompt
       if (turn.userMessage) {
         appendMessage(out, turn.userMessage, turn.index, tag, body, c)
+        spacer(turn.index)
+      }
+
+      const { byCall, unmatched } = groupToolResults(turn)
+      const appendToolResult = (tr: NormalizedMessage): void => {
+        // Inline preview is capped; the expanded reader gets the full, uncapped text.
+        const fullRaw = tr.blocks.map((b) => b.text ?? "").join("\n")
+        const raw = fullRaw.slice(0, TOOL_RESULT_FULL_CAP).split("\n")
+        const color = tr.isError ? c.toolError : c.toolResult
+        const label = `${tr.isError ? " · error" : ""} · ${tr.toolName ?? "tool"}`
+        const expand = { title: `tool result · ${tr.toolName ?? "tool"}`, body: fullRaw, color }
+        tag(`result${label}`, color, turn.index, "toolResult", expand)
+        for (const l of raw.slice(0, TOOL_RESULT_PREVIEW_LINES)) body(l, color, true, turn.index, "toolResult", expand)
+        const more = fullRaw.split("\n").length - TOOL_RESULT_PREVIEW_LINES
+        if (more > 0) {
+          const hint = `+${more} more line${more === 1 ? "" : "s"} — Enter to expand`
+          body(hint, c.hint, true, turn.index, "hint", expand)
+        }
         spacer(turn.index)
       }
 
@@ -233,37 +256,9 @@ export function createSessionDetail(
           tag(`tool · call · ${b.toolName ?? "tool"}(${inputPreview})`, c.toolUse, turn.index, "toolUse", expand)
         }
 
-        // tool results — paired output of the actions. Inline preview is capped;
-        // the expanded reader gets the full, uncapped text.
-        for (const tr of turn.toolResults) {
-          const fullRaw = tr.blocks.map((b) => b.text ?? "").join("\n")
-          const previewSrc = fullRaw.slice(0, TOOL_RESULT_FULL_CAP)
-          const raw = previewSrc.split("\n")
-          const color = tr.isError ? c.toolError : c.toolResult
-          const expand = { title: `tool result · ${tr.toolName ?? "tool"}`, body: fullRaw, color }
-          tag(
-            `result${tr.isError ? " · error" : ""} · ${tr.toolName ?? "tool"}`,
-            color,
-            turn.index,
-            "toolResult",
-            expand
-          )
-          for (const l of raw.slice(0, TOOL_RESULT_PREVIEW_LINES))
-            body(l, color, true, turn.index, "toolResult", expand)
-          const totalLines = fullRaw.split("\n").length
-          const more = totalLines - TOOL_RESULT_PREVIEW_LINES
-          if (more > 0)
-            body(
-              `+${more} more line${more === 1 ? "" : "s"} — Enter to expand`,
-              c.hint,
-              true,
-              turn.index,
-              "hint",
-              expand
-            )
-          out.push({ text: "", kind: "spacer", turn: turn.index, indent: 0 })
-        }
+        for (const tr of byCall.get(call) ?? []) appendToolResult(tr)
       }
+      for (const tr of unmatched) appendToolResult(tr)
 
       out.push({ text: "└─", color: c.toolResult, dim: true, kind: "close", turn: turn.index, indent: 0 })
       spacer(turn.index)
@@ -330,7 +325,7 @@ export function createSessionDetail(
       const start = Math.max(0, Math.min(safeCursor - half, Math.max(0, rLines.length - viewportRows)))
       const visible = rLines.slice(start, start + viewportRows)
 
-      const subtitle = `${meta.name ?? meta.id.slice(0, 8)}  ${tildeHome(meta.cwd || meta.project)} · ${session.turns.length} turns · ${session.assistantCalls.length} reqs · ${anchors.length} blocks`
+      const subtitle = `${meta.name ? `${meta.id.slice(0, 8)} · ` : ""}${tildeHome(meta.cwd || meta.project)} · ${session.turns.length} turns · ${session.assistantCalls.length} reqs · ${anchors.length} blocks`
 
       renderHeader(renderer, container, meta.name ?? meta.id.slice(0, 8), subtitle, theme, cols)
 
@@ -473,6 +468,27 @@ function prettyToolInput(input: unknown): string {
   }
 }
 
+/**
+ * Pair a turn's tool results with the request that made the call: by call id, else
+ * the latest request before the result. Results with no request before them are `unmatched`.
+ */
+function groupToolResults(turn: Turn): {
+  byCall: Map<NormalizedMessage, NormalizedMessage[]>
+  unmatched: NormalizedMessage[]
+} {
+  const byCall = new Map<NormalizedMessage, NormalizedMessage[]>()
+  const unmatched: NormalizedMessage[] = []
+  for (const result of turn.toolResults) {
+    const call =
+      turn.assistantCalls.find((m) =>
+        m.blocks.some((b) => b.kind === "tool_use" && b.toolCallId !== undefined && b.toolCallId === result.toolCallId)
+      ) ?? turn.assistantCalls.findLast((m) => m.entryIndex <= result.entryIndex)
+    if (!call) unmatched.push(result)
+    else byCall.set(call, [...(byCall.get(call) ?? []), result])
+  }
+  return { byCall, unmatched }
+}
+
 type TagFn = (text: string, color: string, turn: number, kind: Kind, expand?: ReaderContent) => void
 type BodyFn = (text: string, color: string, dim: boolean, turn: number, kind: Kind, expand?: ReaderContent) => void
 
@@ -510,7 +526,7 @@ function buildEvent(
   c: ReturnType<typeof C>
 ) {
   const detail = e.detail ?? ""
-  const fullBody = typeof e.body === "string" ? e.body : detail
+  const fullBody = typeof e.body === "string" ? e.body : typeof e.summary === "string" && e.summary ? e.summary : detail
   if (e.kind === "compaction") {
     const expand = { title: "compaction", body: fullBody, color: c.compaction }
     tag("compaction", c.compaction, turn, "compaction", expand)

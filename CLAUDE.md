@@ -5,11 +5,11 @@ per-turn context before/after, compaction ("pruning"), and full session transcri
 
 ## Stack & conventions
 
-- **Bun** (mise-managed) + TypeScript + **OpenTUI** (`@opentui/core` + `@opentui/react`). No build step.
-- Run: `bun run start`. Typecheck: `bun run typecheck`.
+- **Bun** (mise-managed) + TypeScript + **OpenTUI** Core (`@opentui/core`, no React). No build step.
+- Run: `aube run start`. Typecheck: `aube run typecheck`.
 - `src/vendor/pi/*` is vendored verbatim (MIT) from the installed `@earendil-works/pi-coding-agent`
-  dist — do NOT edit by hand; re-sync per `src/vendor/pi/NOTE.md`.
+  source — do NOT edit by hand; re-sync per `src/vendor/pi/NOTE.md`.
 - Adapters (one per agent) live in `src/adapters/<tool>/` and produce the normalized `AgentSession`.
-- Keep deps minimal: `@opentui/core`, `@opentui/react`, react, bun:sqlite only.
+- Keep deps minimal: `@opentui/core`, `@ff-labs/fff-bun`, `effect`; `bun:sqlite` is built in.
 - Use Bun builtins (`Bun.file`, `bun:sqlite`) over node libs.
 - Read `AGENTS.md` for the full project guide.

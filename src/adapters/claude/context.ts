@@ -570,7 +570,9 @@ export function buildClaudeContextInfo(input: ClaudeContextInput): SessionContex
     tools.push(...[...new Set(observedTools)].sort())
   }
 
-  notes.push("per-request context tokens + messages are exact (usage.input + cache_read_input_tokens)")
+  notes.push(
+    "per-request token counts are exact (input + cache reads + cache writes); message lists are rebuilt from the transcript"
+  )
   if (gitBranch) notes.push(`git branch: ${gitBranch}`)
 
   return {

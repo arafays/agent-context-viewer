@@ -1,15 +1,17 @@
 /**
  * Context reconstruction for Pi sessions.
- * Uses the vendored Pi 0.87.1 pure functions so the rebuilt system prompt and
- * per-request context match what Pi actually sent (modulo files changed since).
+ * Pi 0.87+ stores the system prompt and tool set it sent, so those are replayed
+ * from the session. Older sessions get a prompt rebuilt with the vendored builder
+ * from today's files.
  */
 
 import type { ContextFile } from "../../vendor/pi/context-files.ts"
 import { loadProjectContextFiles } from "../../vendor/pi/context-files.ts"
 import { convertToLlm } from "../../vendor/pi/messages.ts"
 import { buildSessionContext } from "../../vendor/pi/session-context.ts"
-import { buildSystemPrompt, installedPiVersion, VENDORED_PI_VERSION } from "../../vendor/pi/system-prompt.ts"
+import { buildSystemPrompt, VENDORED_PI_VERSION } from "../../vendor/pi/system-prompt.ts"
 import { TOOL_PROMPT_SNIPPETS } from "../../vendor/pi/tool-snippets.ts"
+import { getCurrentSystemPrompt, getCurrentTools } from "../../vendor/pi/transcript.ts"
 import type { AgentMessage, SessionEntry } from "../../vendor/pi/types.ts"
 import type {
   ContextPoint,
@@ -20,7 +22,7 @@ import type {
   ContextFile as ViewContextFile
 } from "../types.ts"
 import { collectExtensionToolBits, describeScannedPackages, loadMcpToolSnippets } from "./extension-prompt.ts"
-import { getAgentDir } from "./index.ts"
+import { getAgentDir, messageBlocks } from "./index.ts"
 import { loadPiSkills, loadPromptSources } from "./resources.ts"
 
 const DEFAULT_TOOLS = ["read", "bash", "edit", "write"]
@@ -53,8 +55,50 @@ export function sessionTools(entries: SessionEntry[]): string[] {
   return Array.from(seen)
 }
 
+function unescapeXml(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&")
+}
+
+/** The prompt, tools, context files and skills Pi recorded in the session, or null for sessions before 0.87. */
+function storedContextInfo(entries: SessionEntry[]): SessionContextInfo | null {
+  const messages = buildSessionContext(entries).messages
+  const systemPrompt = getCurrentSystemPrompt(messages)
+  if (!systemPrompt) return null
+  const agentDir = getAgentDir()
+  const contextFiles: ViewContextFile[] = []
+  for (const m of systemPrompt.matchAll(
+    /<project_instructions path="([^"]*)">\n([\s\S]*?)\n<\/project_instructions>/g
+  )) {
+    contextFiles.push({ path: m[1]!, content: m[2]!, global: m[1]!.startsWith(agentDir) })
+  }
+  const skills: SessionContextInfo["skills"] = []
+  for (const m of systemPrompt.matchAll(
+    /<skill>\s*<name>([\s\S]*?)<\/name>\s*<description>([\s\S]*?)<\/description>\s*<location>([\s\S]*?)<\/location>/g
+  )) {
+    skills.push({ name: unescapeXml(m[1]!), description: unescapeXml(m[2]!), filePath: unescapeXml(m[3]!) })
+  }
+  const updates = messages.filter((m) => m.role === "system").length - 1
+  const notes = ["system prompt: exact — replayed from the system messages pi stored in this session"]
+  if (updates > 0) notes.push(`the prompt or tools changed ${updates}× during the session; this is the latest state`)
+  return {
+    systemPrompt,
+    systemPromptSource: "stored",
+    contextFiles,
+    skills,
+    tools: getCurrentTools(messages),
+    reconstructed: false,
+    notes
+  }
+}
+
 /**
- * Reconstruct the system prompt + context files + skills for a Pi session.
+ * System prompt + context files + skills for a Pi session: what Pi stored when it
+ * did, otherwise a reconstruction.
  *
  * Mirrors what `agent-session` feeds `buildSystemPrompt`: per-tool snippet map +
  * per-tool guideline map (never a flattened guideline list), SYSTEM.md as
@@ -66,6 +110,8 @@ export function buildSessionContextInfo(
   cwd: string,
   options?: { tools?: string[]; appendSystemPrompt?: string }
 ): SessionContextInfo {
+  const stored = storedContextInfo(entries)
+  if (stored) return stored
   const agentDir = getAgentDir()
   const tools = options?.tools ?? sessionTools(entries)
 
@@ -108,11 +154,9 @@ export function buildSessionContextInfo(
     global: i === 0 && f.path.startsWith(agentDir)
   }))
 
-  const notes: string[] = []
-  const installed = installedPiVersion()
-  if (installed && installed !== VENDORED_PI_VERSION) {
-    notes.push(`vendored prompt builder is pi ${VENDORED_PI_VERSION}, installed pi is ${installed} — prompt may drift`)
-  }
+  const notes: string[] = [
+    `this session predates stored system prompts — rebuilt with pi ${VENDORED_PI_VERSION}'s prompt builder and today's files`
+  ]
   for (const file of promptSources.files) notes.push(`prompt source: ${file}`)
   notes.push(`${skills.length} skills loaded (${roots.length} sources)`)
   if (uncoveredTools.length > 0) {
@@ -162,6 +206,16 @@ function turnIndexOf(turns: Turn[], entryIndex: number): number | null {
   return null
 }
 
+/** A stored system message: base text, section patches, and tool changes. */
+function systemMessageBlocks(m: AgentMessage): NormalizedMessage["blocks"] {
+  const parts = messageBlocks(m).map((b) => b.text ?? "")
+  for (const [name, value] of Object.entries(m.sections ?? {})) parts.push(value ?? `[section removed: ${name}]`)
+  const names = (tools?: Array<{ name: string }>): string => (tools ?? []).map((t) => t.name).join(", ")
+  if (m.toolsAdded?.length) parts.push(`[tools added: ${names(m.toolsAdded)}]`)
+  if (m.toolsRemoved?.length) parts.push(`[tools removed: ${names(m.toolsRemoved)}]`)
+  return [{ kind: "text", text: parts.filter(Boolean).join("\n\n") }]
+}
+
 /** Per-request context points: token curve + reconstructed context messages. */
 export function buildContextPoints(
   entries: SessionEntry[],
@@ -173,9 +227,10 @@ export function buildContextPoints(
   for (const call of assistantCalls) {
     // "before context" for this request = the session state just before the
     // assistant call (its parent entry), NOT including the response itself.
-    const target = entries[call.entryIndex - 1] ?? entries[call.entryIndex]
+    // entryIndex counts the header line, so the call itself is entries[entryIndex - 1]
+    const target = entries[call.entryIndex - 1]
     if (!target) continue
-    const ctx = buildSessionContext(entries, target.id)
+    const ctx = buildSessionContext(entries, target.parentId)
     const messages = ctx.messages
     const usage: UsageTotals = call.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
     const contextMessages = messages.map((m: AgentMessage) => ({
@@ -190,22 +245,11 @@ export function buildContextPoints(
                 ? ("custom" as const)
                 : m.role === "toolResult"
                   ? ("toolResult" as const)
-                  : ("user" as const),
+                  : m.role === "system"
+                    ? ("developer" as const)
+                    : ("user" as const),
       timestamp: typeof m.timestamp === "number" ? m.timestamp : 0,
-      blocks:
-        typeof m.content === "string"
-          ? [{ kind: "text" as const, text: m.content }]
-          : Array.isArray(m.content)
-            ? m.content.map((b) => {
-                const block = b as { type?: string; text?: string; name?: string }
-                const kind = block.type === "thinking" ? ("thinking" as const) : ("text" as const)
-                return {
-                  kind,
-                  text: block.text ?? "",
-                  toolName: typeof block.name === "string" ? block.name : undefined
-                }
-              })
-            : [],
+      blocks: m.role === "system" ? systemMessageBlocks(m) : messageBlocks(m),
       summary: typeof m.summary === "string" ? m.summary : undefined,
       tokensBefore: typeof m.tokensBefore === "number" ? m.tokensBefore : undefined,
       entryIndex: call.entryIndex,
@@ -219,7 +263,7 @@ export function buildContextPoints(
       model: call.model ?? null,
       thinkingLevel: ctx.thinkingLevel ?? null,
       usage,
-      contextTokens: usage.input + usage.cacheRead,
+      contextTokens: usage.input + usage.cacheRead + usage.cacheWrite,
       contextMessages
     })
     requestIndex++

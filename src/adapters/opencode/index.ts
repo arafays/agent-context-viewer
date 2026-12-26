@@ -1,7 +1,7 @@
 /**
  * opencode adapter — reads the opencode SQLite store (~/.local/share/opencode/opencode.db).
  *
- * Schema facts (verified against opencode 0.146-era DB):
+ * Schema facts (verified against opencode 0.146-era and 2.5.1 DBs):
  *  - `session` has rich precomputed columns: slug, directory, title, agent,
  *    model (JSON string {"id","providerID"}), cost, tokens_input/output/
  *    reasoning/cache_read/cache_write, time_created/updated/compacting/archived.
@@ -19,6 +19,9 @@
  *    are normalized into the same message/parts shape here: user/assistant/
  *    compaction rows map to messages, synthetic/shell rows to `custom`
  *    messages, idle rows are skipped, and system/model/agent rows to events.
+ *  - opencode ≥ 2.4 moves assistant content out of `session_message.data.content`
+ *    into `session_part` (one row per text/reasoning/tool item) and drops the
+ *    legacy `session`/`message`/`part` tables, so every table is optional here.
  *  - `session_message` also holds model-switched / agent-switched events and
  *    persisted `system` notices for every session.
  *
@@ -118,25 +121,24 @@ export function discoverSessions(cache?: MetaCache): SessionMeta[] {
             tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
             time_created, time_updated, time_compacting, time_archived,
             summary_additions, summary_deletions, summary_files`
+  // Later 2.x releases drop the legacy tables, so each one is optional.
   const hasV2 = tableExists(d, "session_v2")
-  let rows = (
-    hasV2
-      ? d
-          .query(
-            `SELECT ${SESSION_COLS} FROM session_v2
-             UNION ALL
-             SELECT ${SESSION_COLS} FROM session WHERE id NOT IN (SELECT id FROM session_v2)`
-          )
-          .all()
-      : d.query(`SELECT ${SESSION_COLS} FROM session`).all()
-  ) as Array<Record<string, unknown>>
+  const hasLegacy = tableExists(d, "session")
+  const hasLegacyMessages = tableExists(d, "message") && tableExists(d, "part")
+  const sources: string[] = []
+  if (hasV2) sources.push(`SELECT ${SESSION_COLS} FROM session_v2`)
+  if (hasLegacy) {
+    sources.push(`SELECT ${SESSION_COLS} FROM session${hasV2 ? " WHERE id NOT IN (SELECT id FROM session_v2)" : ""}`)
+  }
+  if (sources.length === 0) return []
+  let rows = d.query(sources.join(" UNION ALL ")).all() as Array<Record<string, unknown>>
 
   // Legacy membership decides storage: sessions present in `session` keep the
   // message/part read path; v2-only sessions are read from `session_message`.
   const legacyIds = new Set<string>(
-    hasV2
+    hasLegacy && hasLegacyMessages
       ? (d.query(`SELECT id FROM session`).all() as Array<{ id: string }>).map((r) => r.id)
-      : rows.map((r) => String(r.id))
+      : []
   )
 
   // Skip v2-only sessions with no `message` and no `session_message` rows —
@@ -148,12 +150,12 @@ export function discoverSessions(cache?: MetaCache): SessionMeta[] {
         (r) => r.session_id
       )
     )
-    const hasMessageQ = d.query(`SELECT 1 FROM message WHERE session_id = ? LIMIT 1`)
+    const hasMessageQ = hasLegacyMessages ? d.query(`SELECT 1 FROM message WHERE session_id = ? LIMIT 1`) : null
     rows = rows.filter((r) => {
       const id = String(r.id)
       if (legacyIds.has(id)) return true
       if (withSessionMessage.has(id)) return true
-      return Boolean(hasMessageQ.get(id))
+      return Boolean(hasMessageQ?.get(id))
     })
   }
 
@@ -194,18 +196,20 @@ export function discoverSessions(cache?: MetaCache): SessionMeta[] {
     // while `session_id IN (...)` does not help the planner — it still walks
     // every row and json_extract()s every blob.
     const fewMisses = missedV1.length <= 64
-    const msgCountQ = d.query(
-      `SELECT COUNT(*) total,
+    if (missedV1.length === 0) {
+      // nothing in legacy storage (whose tables may not exist at all)
+    } else if (fewMisses) {
+      const msgCountQ = d.query(
+        `SELECT COUNT(*) total,
               SUM(CASE WHEN json_extract(data,'$.role')='user' THEN 1 ELSE 0 END) users
        FROM message WHERE session_id = ?`
-    )
-    const toolCountQ = d.query(
-      `SELECT COUNT(*) c FROM part WHERE session_id = ? AND json_extract(data,'$.type')='tool'`
-    )
-    const compCountQ = d.query(
-      `SELECT COUNT(*) c FROM part WHERE session_id = ? AND json_extract(data,'$.type')='compaction'`
-    )
-    if (fewMisses) {
+      )
+      const toolCountQ = d.query(
+        `SELECT COUNT(*) c FROM part WHERE session_id = ? AND json_extract(data,'$.type')='tool'`
+      )
+      const compCountQ = d.query(
+        `SELECT COUNT(*) c FROM part WHERE session_id = ? AND json_extract(data,'$.type')='compaction'`
+      )
       for (const id of missedV1) {
         const mc = msgCountQ.get(id) as { total: number; users: number | null } | null
         if (mc) msgCounts.set(id, { total: num(mc.total), users: num(mc.users) })
@@ -293,7 +297,9 @@ export function discoverSessions(cache?: MetaCache): SessionMeta[] {
         b.emit(turn, role === "user" ? "user" : "assistant", text)
         if (role === "user") turnBySession.set(sessionId, turn + 1)
       }
-      if (fewMisses) {
+      if (missedV1.length === 0) {
+        // no legacy text to index
+      } else if (fewMisses) {
         // Indexed per-session queries — no full-table join over the multi-GB DB.
         const textRowsQ = d.query(
           `SELECT m.data AS mdata, p.data AS pdata
@@ -379,15 +385,39 @@ export function discoverSessions(cache?: MetaCache): SessionMeta[] {
           const idList = missedV2.map((id) => `'${id.replace(/'/g, "''")}'`).join(",")
           const v2Rows = d
             .query(
-              `SELECT session_id, type, data FROM session_message
+              `SELECT id, session_id, type, data FROM session_message
                WHERE session_id IN (${idList})
                  AND type IN ('user','assistant','synthetic','compaction','shell')
                ORDER BY session_id, seq`
             )
-            .all() as Array<{ session_id: string; type: string; data: string }>
+            .all() as Array<{ id: string; session_id: string; type: string; data: string }>
           const turnBySession = new Map<string, number>()
           const buildersBySession = new Map<string, SearchFileBuilder>()
           const totals = new Map<string, { total: number; users: number }>()
+          // opencode ≥ 2.4 stores assistant content in `session_part` and leaves
+          // `data.content` empty; older rows keep it inline (never both).
+          const partTexts = new Map<string, string[]>()
+          if (tableExists(d, "session_part")) {
+            for (const p of d
+              .query(
+                `SELECT message_id, json_extract(data,'$.text') AS text FROM session_part
+                 WHERE session_id IN (${idList}) AND type = 'text' ORDER BY message_id, ordinal`
+              )
+              .all() as Array<{ message_id: string; text: unknown }>) {
+              if (typeof p.text !== "string") continue
+              const list = partTexts.get(p.message_id)
+              if (list) list.push(p.text)
+              else partTexts.set(p.message_id, [p.text])
+            }
+            for (const p of d
+              .query(
+                `SELECT session_id, COUNT(*) c FROM session_part
+                 WHERE session_id IN (${idList}) AND type = 'tool' GROUP BY session_id`
+              )
+              .all() as Array<{ session_id: string; c: number }>) {
+              toolCounts.set(p.session_id, num(p.c))
+            }
+          }
           for (const r of v2Rows) {
             let data: Record<string, unknown>
             try {
@@ -410,6 +440,7 @@ export function discoverSessions(cache?: MetaCache): SessionMeta[] {
               if (typeof data.text === "string") texts.push(data.text)
             } else if (r.type === "assistant") {
               const content = Array.isArray(data.content) ? data.content : []
+              if (content.length === 0) texts.push(...(partTexts.get(r.id) ?? []))
               for (const c of content) {
                 const item = c as { type?: unknown; text?: unknown }
                 if (item?.type === "tool") {
@@ -511,6 +542,10 @@ interface OcToolPart {
   text?: string
   /** compaction part: why the epoch re-snapshotted (v2 rows carry it) */
   reason?: string
+  /** compaction part: the stored summary (2.4+ rows carry it) */
+  summary?: string
+  /** compaction part: verbatim tail opencode kept next to the summary */
+  recent?: string
   state?: { status?: string; input?: unknown; output?: unknown }
 }
 
@@ -538,21 +573,50 @@ export function loadSession(meta: SessionMeta): AgentSession {
   if (tableExists(d, "session_v2")) {
     s = d.query(`SELECT * FROM session_v2 WHERE id = ?`).get(meta.id) as Record<string, unknown> | null
   }
-  if (!s) s = d.query(`SELECT * FROM session WHERE id = ?`).get(meta.id) as Record<string, unknown> | null
+  if (!s && tableExists(d, "session"))
+    s = d.query(`SELECT * FROM session WHERE id = ?`).get(meta.id) as Record<string, unknown> | null
   if (!s) throw new Error(`opencode session not found: ${meta.id}`)
 
-  const msgRows = d
-    .query(`SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created`)
-    .all(meta.id) as Array<{ id: string; data: string }>
-  const partRows = d
-    .query(`SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created`)
-    .all(meta.id) as Array<{ message_id: string; data: string }>
+  const hasLegacyMessages = tableExists(d, "message") && tableExists(d, "part")
+  const msgRows = hasLegacyMessages
+    ? (d.query(`SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created`).all(meta.id) as Array<{
+        id: string
+        data: string
+      }>)
+    : []
+  const partRows = hasLegacyMessages
+    ? (d.query(`SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created`).all(meta.id) as Array<{
+        message_id: string
+        data: string
+      }>)
+    : []
   // session_message carries events for every era and the full transcript for
   // v2-only sessions. seq is unique per session and strictly time-ordered
   // (verified: 0 inversions across the table).
-  const smRows = d
-    .query(`SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq`)
-    .all(meta.id) as Array<{ type: string; data: string }>
+  const smRows = tableExists(d, "session_message")
+    ? (d.query(`SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq`).all(meta.id) as Array<{
+        id: string
+        type: string
+        data: string
+      }>)
+    : []
+  // opencode ≥ 2.4: assistant content items live here, one row per item, in the
+  // shape `session_message.data.content[]` used before.
+  const contentByMessage = new Map<string, unknown[]>()
+  if (tableExists(d, "session_part")) {
+    for (const p of d
+      .query(`SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY message_id, ordinal`)
+      .all(meta.id) as Array<{ message_id: string; type: string; data: string }>) {
+      try {
+        const item = { ...(JSON.parse(p.data) as Record<string, unknown>), type: p.type }
+        const list = contentByMessage.get(p.message_id)
+        if (list) list.push(item)
+        else contentByMessage.set(p.message_id, [item])
+      } catch {
+        /* skip malformed */
+      }
+    }
+  }
 
   interface OcMsg {
     id: string
@@ -595,13 +659,20 @@ export function loadSession(meta: SessionMeta): AgentSession {
       } catch {
         continue
       }
+      // only a completed compaction replaces history (rows from before 2.4 have no status)
+      if (r.type === "compaction" && typeof data.status === "string" && data.status !== "completed") continue
       if (r.type === "user" || r.type === "compaction") {
         // a compaction row replaces history exactly like a v1 compaction part
         // attached to a user-role message
         messages.push({ id: entryId, role: "user", data: { role: "user", time: data.time } })
         const parts: OcToolPart[] = []
         if (r.type === "compaction") {
-          parts.push({ type: "compaction", reason: typeof data.reason === "string" ? data.reason : undefined })
+          parts.push({
+            type: "compaction",
+            reason: typeof data.reason === "string" ? data.reason : undefined,
+            summary: typeof data.summary === "string" && data.summary.trim() ? data.summary : undefined,
+            recent: typeof data.recent === "string" && data.recent.trim() ? data.recent : undefined
+          })
         } else if (typeof data.text === "string" && data.text.length > 0) {
           parts.push({ type: "text", text: data.text })
         }
@@ -609,7 +680,8 @@ export function loadSession(meta: SessionMeta): AgentSession {
       } else if (r.type === "assistant") {
         const model = data.model as { id?: unknown; providerID?: unknown } | undefined
         const parts: OcToolPart[] = []
-        const content = Array.isArray(data.content) ? data.content : []
+        const inline = Array.isArray(data.content) ? data.content : []
+        const content = inline.length > 0 ? inline : (contentByMessage.get(r.id) ?? [])
         for (const c of content) {
           const item = c as {
             type?: unknown
@@ -662,6 +734,12 @@ export function loadSession(meta: SessionMeta): AgentSession {
           }
         })
         partsByMsg.set(entryId, parts)
+      } else if (r.type === "location-switched") {
+        // sent to the model as a user-role notice (session/runner/to-llm-message.ts)
+        const directory = (data.location as { directory?: unknown } | undefined)?.directory
+        if (typeof directory !== "string") continue
+        messages.push({ id: entryId, role: "custom", data: { ...data, customType: r.type } })
+        partsByMsg.set(entryId, [{ type: "text", text: `The working directory has been changed to ${directory}.` }])
       } else if (r.type === "synthetic" || r.type === "shell") {
         // pushed into the LLM context as custom messages; they don't start a turn
         let text = ""
@@ -725,23 +803,30 @@ export function loadSession(meta: SessionMeta): AgentSession {
         .map((p) => (p as { text?: string }).text ?? "")
         .join("\n")
         .trim()
+      const compPart = parts.find((p) => p.type === "compaction")
+      const summary = compPart?.summary ?? "auto-compaction"
       const norm: NormalizedMessage = {
         role: hasCompaction ? "compactionSummary" : "user",
         timestamp: ts,
-        blocks: hasCompaction ? [] : text ? [textBlock(text)] : [],
-        summary: hasCompaction ? "auto-compaction" : undefined,
+        blocks: hasCompaction
+          ? compPart?.recent
+            ? [textBlock(`<recent-context>\n${compPart.recent}\n</recent-context>`)]
+            : []
+          : text
+            ? [textBlock(text)]
+            : [],
+        summary: hasCompaction ? summary : undefined,
         entryIndex: i
       }
       llm.push(norm)
       current = startTurn(norm, ts, i)
       if (hasCompaction) {
         const lastCall = assistantCalls[assistantCalls.length - 1]
-        const compPart = parts.find((p) => p.type === "compaction")
         current.events.push({
           kind: "compaction",
           timestamp: ts,
           detail: `compaction (${compPart?.reason ?? "auto"})`,
-          summary: "auto-compaction",
+          summary,
           tokensBefore: lastCall ? (lastCall.usage?.input ?? 0) + (lastCall.usage?.cacheRead ?? 0) : 0,
           entryIndex: i
         })
@@ -798,6 +883,9 @@ export function loadSession(meta: SessionMeta): AgentSession {
       .join("\n")
       .trim()
     if (reply) blocks.push(textBlock(reply))
+    for (const tp of toolParts) {
+      blocks.push({ kind: "tool_use", toolName: tp.tool ?? "tool", toolCallId: tp.callID, input: tp.state?.input })
+    }
     const patchNote =
       patchParts.length > 0 ? `\n⛭ patch applied to ${patchParts.length} file${patchParts.length === 1 ? "" : "s"}` : ""
     if (patchNote.trim()) blocks.push(textBlock(patchNote.trim()))
@@ -852,7 +940,13 @@ export function loadSession(meta: SessionMeta): AgentSession {
   let agentChanges = 0
   let modelChanges = 0
   for (const ev of smRows) {
-    if (ev.type !== "model-switched" && ev.type !== "agent-switched" && ev.type !== "system") continue
+    if (
+      ev.type !== "model-switched" &&
+      ev.type !== "agent-switched" &&
+      ev.type !== "location-switched" &&
+      ev.type !== "system"
+    )
+      continue
     let data: Record<string, unknown>
     try {
       data = JSON.parse(ev.data) as Record<string, unknown>
@@ -872,6 +966,15 @@ export function loadSession(meta: SessionMeta): AgentSession {
       agentChanges += 1
       const detail = typeof data.agent === "string" ? data.agent : String(data.previous ?? "")
       const e: SessionEventView = { kind: "custom", timestamp: ts, detail: `agent → ${detail}` }
+      events.push(e)
+      attachEvent(turns, ts, e)
+    } else if (ev.type === "location-switched") {
+      const directory = (data.location as { directory?: unknown } | undefined)?.directory
+      const e: SessionEventView = {
+        kind: "custom",
+        timestamp: ts,
+        detail: `directory → ${typeof directory === "string" ? directory : "unknown"}`
+      }
       events.push(e)
       attachEvent(turns, ts, e)
     } else {
@@ -917,7 +1020,7 @@ export function loadSession(meta: SessionMeta): AgentSession {
       model: call.model ?? null,
       thinkingLevel: null,
       usage: call.usage ?? zeroUsage(),
-      contextTokens: (call.usage?.input ?? 0) + (call.usage?.cacheRead ?? 0),
+      contextTokens: (call.usage?.input ?? 0) + (call.usage?.cacheRead ?? 0) + (call.usage?.cacheWrite ?? 0),
       contextMessages: llm.slice(start, pos)
     })
   }

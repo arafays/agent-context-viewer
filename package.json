@@ -1,6 +1,6 @@
 {
   "name": "agent-context-viewer",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "TUI that shows how AI coding agents assemble context — system prompts, AGENTS.md files, per-turn context before/after, and full transcripts.",
   "license": "MIT",
@@ -25,19 +25,20 @@
     "prepare": "effect-tsgo patch --typescript --no-oxlint",
     "verify:integrations": "bun run scripts/verify-integrations.ts",
     "verify:codex": "bun run scripts/verify-codex-fixture.ts",
+    "verify:fixtures": "bun run scripts/verify-fixtures.ts",
     "verify:release": "bun run scripts/verify-release.ts"
   },
   "dependencies": {
-    "@ff-labs/fff-bun": "^0.11.0",
-    "@opentui/core": "^0.5.17",
-    "effect": "^3.22.4"
+    "@ff-labs/fff-bun": "^0.12.1",
+    "@opentui/core": "^0.9.19",
+    "effect": "^3.22.6"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.6",
+    "@biomejs/biome": "^2.6.12",
     "@effect/language-service": "^0.87.5",
-    "@effect/tsgo": "0.36.4",
-    "@types/bun": "^1.4.4",
-    "typescript": "^7.0.2"
+    "@effect/tsgo": "0.80.0",
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "typescript": "^7.0.2"

@@ -4,31 +4,34 @@ This directory contains pure functions copied verbatim (with light TypeScript ty
 from the installed `@earendil-works/pi-coding-agent` package so this TUI can
 reconstruct Pi sessions with exact fidelity.
 
-- **Source version:** `0.87.1`
+- **Source version:** `1.12.0`, except `system-prompt.ts` and `tool-snippets.ts`, which stay at `0.87.1`
 - **Source package:** `@earendil-works/pi-coding-agent` (npm)
 - **Source repo:** https://github.com/earendil-works/pi (`packages/coding-agent`)
 - **License:** MIT
+
+**Why two versions:** Pi has stored the system prompt it sends in the session since
+0.87, and the adapter replays that (`transcript.ts`). The prompt builder only runs for
+sessions older than that, so its wording is kept from that era on purpose. Do not
+bump `system-prompt.ts`/`tool-snippets.ts` to newer wording.
 
 ## What was vendored and from where (in `dist/`)
 
 | File here | Source | Notes |
 |---|---|---|
-| `session-context.ts` | `core/session-manager.js` | `parseSessionEntries`, `migrateSessionEntries`, `getLatestCompactionEntry`, `buildSessionPath`, `getSessionContextSettings`, `sessionEntryToContextMessages`, `buildContextEntries`, `projectContextEntry`, `buildSessionProjection`, `buildSessionContext`, `loadEntriesFromFile` (+ `parseSessionEntryLine`) — synced at 0.87.1 (`CURRENT_SESSION_VERSION` = 3 in both). **Omission:** dist's trailing `appendFileSync` repair in `loadEntriesFromFile` (rewrites a session file missing its final newline) is intentionally not ported — this viewer is read-only |
+| `session-context.ts` | `core/session-manager.js` | `parseSessionEntries`, `migrateSessionEntries`, `getLatestCompactionEntry`, `buildSessionPath`, `getSessionContextSettings`, `sessionEntryToContextMessages`, `buildContextEntries`, `projectContextEntry`, `buildSessionProjection`, `buildSessionContext`, `loadEntriesFromFile` (+ `parseSessionEntryLine`) — synced at 1.12.0 (`CURRENT_SESSION_VERSION` = 3 in both). **Omission:** dist's trailing `appendFileSync` repair in `loadEntriesFromFile` (rewrites a session file missing its final newline) is intentionally not ported — this viewer is read-only |
 | `system-prompt.ts` | `core/system-prompt.js` + `core/skills.js` (`formatSkillsForPrompt`) | `buildSystemPrompt` — docs paths resolved against installed package dir at runtime (`getPiPackageDir`, realpathed so they match what the running pi prints). Sections joined with `"\n\n"` exactly like pi-ai's `getSystemMessageText` |
 | `context-files.ts` | `core/resource-loader.js` (`loadProjectContextFiles`, `loadContextFileFromDir`, `findShadowedContextFile`) + `core/footer-data-provider.js` (`findGitPaths`) + `utils/paths.js` (`canonicalizePath`, `resolvePath`) | AGENTS.md/CLAUDE.md hierarchy discovery, incl. `AGENTS.override.md` + BOM stripping |
-| `messages.ts` | `core/messages.js` | `createCustomMessage`, `createCompactionSummaryMessage`, `createBranchSummaryMessage`, `convertToLlm` (incl. the `system` role case), `bashExecutionToText`, summary prefixes/suffixes — synced at 0.87.1 |
-| `paths.ts` | `utils/paths.js` + `.d.ts` | `PathInputOptions`, `canonicalizePath`, `normalizeWindowsShellPath`, `normalizePath`, `resolvePath` — synced at 0.87.1. Not ported (unused here): `getFileRevision`, `isLocalPath`, `getCwdRelativePath`, `formatPathRelativeToCwdOrAbsolute`, `markPathIgnoredByCloudSync` (spawns `xattr`/`setfattr`) |
+| `messages.ts` | `core/messages.js` | `createCustomMessage`, `createCompactionSummaryMessage`, `createBranchSummaryMessage`, `convertToLlm` (incl. the `system` role case), `bashExecutionToText`, `bashTruncationNote`, summary prefixes/suffixes — synced at 1.12.0 |
+| `paths.ts` | `utils/paths.js` + `.d.ts` | `PathInputOptions`, `canonicalizePath`, `getPathComparisonKey`, `pathsEqual`, `isPathWithin`, `normalizeWindowsShellPath`, `normalizePath`, `resolvePath` — synced at 1.12.0. Not ported (unused here): `getFileRevision`, `isLocalPath`, `shortenHomePath`, `getCwdRelativePath`, `formatPathRelativeToCwdOrAbsolute`, `markPathIgnoredByCloudSync` (spawns `xattr`/`setfattr`) |
 | `types.ts` | `core/session-manager.d.ts` + `core/messages.d.ts` | Structural subset of pi's session/message types, incl. 0.87.1 additions: `UsageEntry`, `ContextEditEntry`, `CompactionEntry.systemMessage`, `ProjectedSessionEntry`/`SessionProjection`, `"system"` role |
+| `transcript.ts` | pi-ai `utils/transcript.ts` + `utils/text.ts` | `getCurrentTools` (names only), `getCurrentSystemPrompt` — replays stored `system` messages |
 | `tool-snippets.ts` | `core/tools/index.js` | **Generated** by `scripts/extract-tool-snippets.ts` — do not edit by hand. Extracts `promptSnippet`/`promptGuidelines` from `createAllToolDefinitions(cwd, {})` (falling back to a source scan for older versions) |
 
 ## Re-syncing after a Pi upgrade
 
-```sh
-bun run extract-tool-snippets   # regenerates tool-snippets.ts for the installed version
-```
-
-Then manually diff `session-context.ts` / `system-prompt.ts` / `context-files.ts` /
-`messages.ts` against the new `dist/` and port any changes. The pure functions are
+Diff `session-context.ts` / `context-files.ts` / `messages.ts` / `paths.ts` /
+`transcript.ts` against the new release and port any changes. Run
+`aube run verify:fixtures` afterwards. The pure functions are
 stable, but compaction/session-format changes (version bumps) land here first.
 
 ## Fidelity notes
@@ -39,8 +42,8 @@ stable, but compaction/session-format changes (version bumps) land here first.
 - `getPiPackageDir()` mirrors pi's own `getPackageDir()` (`PI_PACKAGE_DIR` env, then the
   mise npm install layouts, then `node_modules`) and returns the realpath, so the docs
   paths embedded in `<docs>` match the running pi's `import.meta.url`.
-- `loadProjectContextFiles(cwd)` reads AGENTS.md files **as they exist today** — Pi does
-  not snapshot them into the session file, so historical sessions show a "reconstructed,
+- `loadProjectContextFiles(cwd)` reads AGENTS.md files **as they exist today**, so
+  sessions without a stored prompt show a "reconstructed,
   may differ from session date" caveat in the UI.
 - Skills / SYSTEM.md / extension prompt snippets are loaded by the adapter (not vendored):
   see `src/adapters/pi/resources.ts` (trust.json, SYSTEM.md/APPEND_SYSTEM.md precedence,

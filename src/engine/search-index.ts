@@ -14,14 +14,13 @@
  * full-parse cost for every session.
  */
 import type { Stats } from "node:fs"
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { FileFinder } from "@ff-labs/fff-bun"
 import type { AgentSession, AgentTool, SessionMeta } from "../adapters/types.ts"
+import { ensureCacheRoot, ensurePrivateDir, safeSegment, writePrivateFile } from "./private-fs.ts"
 import { sessionSearchLines } from "./transcript-lines.ts"
 
-const CACHE_ROOT = "acv"
 /** grep files larger than this are skipped (fff default is 10MB). */
 const MAX_FILE_SIZE = 10 * 1024 * 1024
 
@@ -49,16 +48,13 @@ export interface SearchIndex {
   destroy(): void
 }
 
-function getCacheDir(): string {
-  const base = process.env.XDG_CACHE_HOME?.trim() ? process.env.XDG_CACHE_HOME : join(homedir(), ".cache")
-  return join(base, CACHE_ROOT)
-}
-
 /** Rel path of a session's search file below the `search/` root. */
 function searchFileRel(meta: SessionMeta): string {
-  const safeProject = (meta.project || meta.cwd || "misc").replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "") || "misc"
-  const safeId = (meta.id || "session").replace(/[^\w.-]+/g, "_").slice(0, 120) || "session"
-  return join(meta.tool, safeProject, `${safeId}.txt`)
+  const safeProject = safeSegment(
+    (meta.project || meta.cwd || "misc").replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, ""),
+    "misc"
+  )
+  return join(meta.tool, safeProject, `${sanitizeId(meta.id)}.txt`)
 }
 
 /**
@@ -71,7 +67,7 @@ function sessionFileName(meta: SessionMeta): string {
 
 /** Sanitize a sessionId for use in a path segment (matches sessionFileName). */
 function sanitizeId(id: string): string {
-  return (id || "session").replace(/[^\w.-]+/g, "_").slice(0, 120) || "session"
+  return safeSegment((id || "session").slice(0, 120), "session")
 }
 
 /** Fingerprint of the session source the search file was built from. */
@@ -91,10 +87,7 @@ function readFingerprint(file: string): string | null {
 /** Write `<file>.sig` atomically (best-effort). */
 function writeFingerprint(file: string, fp: string): void {
   try {
-    const sig = `${file}.sig`
-    const tmp = `${sig}.tmp-${process.pid}`
-    writeFileSync(tmp, fp, "utf8")
-    renameSync(tmp, sig)
+    writePrivateFile(`${file}.sig`, fp)
   } catch {
     /* cache is best-effort */
   }
@@ -152,9 +145,9 @@ export function buildSearchIndex(
   sessionsByTool: Record<AgentTool, SessionMeta[]>,
   enumerateTools?: AgentTool[]
 ): BuildResult {
-  const dir = getCacheDir()
+  const dir = ensureCacheRoot()
   const searchDir = join(dir, "search")
-  mkdirSync(searchDir, { recursive: true })
+  ensurePrivateDir(searchDir)
 
   const index: SearchIndex = {
     ready: false,
@@ -163,12 +156,10 @@ export function buildSearchIndex(
       const lines = sessionSearchLines(meta, session.turns, { systemPrompt: session.contextInfo.systemPrompt })
       if (lines.length === 0) return 0
       const text = lines.map((l) => `${l.header}\n${l.content}\n`).join("")
-      mkdirSync(dirname(file), { recursive: true })
+      ensurePrivateDir(dirname(file))
       // write to a temp sibling then rename so fff's watcher sees one atomic
       // `created` event (avoids indexing a half-written file).
-      const tmp = `${file}.tmp-${process.pid}`
-      writeFileSync(tmp, text, "utf8")
-      renameSync(tmp, file)
+      writePrivateFile(file, text)
       writeFingerprint(file, fingerprintOf(meta))
       // fff was created with disableWatch; rescan so the new content is indexed.
       this.finder?.scanFiles()
@@ -290,11 +281,9 @@ export function buildSearchIndex(
       // materialize from the discovery-pass searchText (adapters populate it).
       const text = meta.searchText ?? ""
       if (!text) continue
-      mkdirSync(dirname(file), { recursive: true })
-      const tmp = `${file}.tmp-${process.pid}`
+      ensurePrivateDir(dirname(file))
       try {
-        writeFileSync(tmp, text, "utf8")
-        renameSync(tmp, file)
+        writePrivateFile(file, text)
         writeFingerprint(file, fingerprintOf(meta))
         written++
       } catch (e) {

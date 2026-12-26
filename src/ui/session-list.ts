@@ -105,7 +105,7 @@ export function createSessionList(tool: AgentTool, project: string | null): Scre
       for (const [i, s] of visible.entries()) {
         const isSel = start + i === sel
         const title = truncate(s.name?.trim() || s.id.slice(0, 12), titleWidth).padEnd(titleWidth)
-        const tokens = s.tokens.input + s.tokens.cacheRead
+        const tokens = s.tokens.input + s.tokens.cacheRead + s.tokens.cacheWrite
         const tokenLabel =
           tokens >= 1_000_000
             ? `${(tokens / 1_000_000).toFixed(1)}M`

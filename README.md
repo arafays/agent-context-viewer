@@ -7,12 +7,15 @@ reconstructed system prompt.
 
 Built with **Bun + OpenTUI Core**. Ships **six** adapters:
 
-- **Pi** — prompt reconstructed from vendored Pi internals and current resources;
-  compaction-aware conversation snapshots.
+- **Pi** — the system prompt and tools Pi 0.87+ stores in the session, replayed
+  exactly; older sessions get a prompt rebuilt with vendored Pi internals.
+  Compaction-aware conversation snapshots.
 - **Codex** — recorded base instructions and inline instructions; model and
   thinking level from turn context; usage separates cached and uncached input.
+  Reads compressed (`.jsonl.zst`) and archived rollouts, and compactions.
 - **Claude Code** — recorded `prompt_snapshot` attachments when present, with
   reconstruction as a fallback; per-request usage and compaction events.
+  Subagent transcripts are listed as their own sessions.
 - **opencode** — SQLite session/message stores, persisted instruction evidence,
   and reconstructed agent prompts with per-section provenance notes.
 - **Cursor** — composer and bubble transcripts from `state.vscdb`; context usage
@@ -42,7 +45,7 @@ to copy its full content to the terminal clipboard (OSC 52).
 │                      ││                                                      │
 ╰──────────────────────╯╰──────────────────────────────────────────────────────╯
 
- move j/k  tool Tab/g/G  search /  open Enter  quit q
+ move j/k  search /  open Enter  tool Tab/Shift+Tab  quit q
 ```
 
 ## The headline screen: before/after context per prompt
@@ -53,7 +56,7 @@ plus the exact context snapshot the model saw.
 
 ```
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ CONTEXT TOKENS PER REQUEST (input+cacheRead) — max 195.3k                    │
+│ TOKENS PER REQUEST (input + cache) — max 195.3k                              │
 │ > #  0 ██░░░░░░░░░░░░░░░░░░░░░░░░  15.8k  in  15.8k  cache      0            │
 │   #  2 ███░░░░░░░░░░░░░░░░░░░░░░░  20.4k  in   1.4k  cache  18.9k            │
 │   #  3 ███░░░░░░░░░░░░░░░░░░░░░░░  22.3k  in   1.2k  cache  21.1k            │
@@ -94,7 +97,8 @@ capture of every model request, so unavailable information is labeled explicitly
 ```
 j / k        move / scroll            PgUp / PgDn   page scroll
 ↑ ↓          move                     Enter         open session / expand block
-Tab or g / G switch agent tool (home) /             fuzzy search
+Tab / S-Tab  next / previous agent    /             fuzzy search
+G / g        same as Tab / Shift+Tab (home screen)
 c            context view             s             system prompt view
 f            context files view       d             toggle context snapshots
 t            toggle thinking blocks   ?             help
@@ -125,6 +129,8 @@ checked your OpenRouter balance.
 - `Enter` on a global search result opens the transcript **jumped to the matching turn**.
 - The index is built once from a per-session text cache (`~/.cache/acv/`,
   rebuilt automatically when sessions change) and reuses it on later launches.
+  The cache holds transcript text, so only your user can read it; delete the
+  directory to clear it.
 
 > opencode sessions index **user + assistant text** (not tool output), which
 > keeps the 5GB DB fast to index while covering prompt/reply search.
@@ -171,11 +177,12 @@ To cut a release:
 aube run typecheck
 aube run verify:ui
 aube run verify:codex
+aube run verify:fixtures
 aube run build:release
 aube run verify:release
 # Commit and push the release changes first; package.json must match the tag.
-git tag v0.2.1
-git push origin v0.2.1
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
 A manual workflow dispatch builds downloadable Actions artifacts without
@@ -205,9 +212,10 @@ SSH Keys), `AUR_USERNAME`, and `AUR_EMAIL`.
 ## How context is reconstructed
 
 Pi session files (`~/.pi/agent/sessions/<project-slug>/*.jsonl`) store every
-message and event but **not** the system prompt. `acv` reconstructs it with the
-exact same code Pi uses, vendored from `@earendil-works/pi-coding-agent@0.87.1`
-(MIT, see `src/vendor/pi/NOTE.md`):
+message and event. Since 0.87 they also store the system prompt and tool changes,
+which `acv` replays. For older sessions it reconstructs the prompt with Pi's own
+code, vendored from `@earendil-works/pi-coding-agent` (MIT, see
+`src/vendor/pi/NOTE.md`):
 
 - `buildSystemPrompt` — base prompt + tool snippets + guidelines + skills + cwd
 - `loadProjectContextFiles` — global `AGENTS.md` + per-level `AGENTS.md`/`CLAUDE.md`
@@ -217,11 +225,11 @@ exact same code Pi uses, vendored from `@earendil-works/pi-coding-agent@0.87.1`
 - `sessionEntryToContextMessages` — entry → LLM message mapping
 
 Per-request context size comes from the `usage` fields Pi records on every
-assistant message (`input` + `cacheRead`). The before-context for request *N* is
+assistant message (`input` + `cacheRead` + `cacheWrite`). The before-context for request *N* is
 the session state at the parent entry (i.e. what the model saw, excluding the
 response itself).
 
-**Reconstruction caveat:** `AGENTS.md` files are read as they exist *today*; if they changed
+**Reconstruction caveat:** in reconstructed prompts, `AGENTS.md` files are read as they exist *today*; if they changed
 since the session ran, the reconstruction is a faithful snapshot of the current
 files, not a time-travel. Tool snippets are static per Pi version.
 Codex base instructions are exact when stored in the session file; context
@@ -237,7 +245,7 @@ src/
     types.ts        normalized session model (ToolInfo, SessionMeta, Turn, ContextPoint…)
     registry.ts     tool registry + discovery/load dispatch
     pi/index.ts     discovery (fast header scan), tolerant JSONL parse, turn grouping, usage
-    pi/context.ts   system-prompt reconstruction, per-request context points
+    pi/context.ts   stored or reconstructed system prompt, per-request context points
     codex/index.ts  inline session parsing (exact): base_instructions, developer/user
                     messages (permissions/AGENTS.md/skills), token_count usage, turn_context
     claude/index.ts ~/.claude/projects/*.jsonl: per-request usage (input+cache_read+
@@ -260,8 +268,9 @@ src/
                     (header `[tool] [project] [model] [date] [turn N] tag` + content)
     search-index.ts fff-backed content index: per-session cache files in
                     ~/.cache/acv/, fuzzy grep wrapper, stale cleanup
+    private-fs.ts   owner-only cache files and database copies
   vendor/pi/        vendored Pi internals (MIT) — session-context, system-prompt,
-                    context-files, messages, tool-snippets (generated)
+                    context-files, messages, transcript, tool-snippets (generated)
   ui/               OpenTUI Core screens: home, session-list, session-detail,
                     context-view, system-prompt-view, context-files-view,
                     search-panel, reader, theme, clipboard (OSC 52)
@@ -272,11 +281,12 @@ scripts/
   smoke.ts                  adapter sanity check against real Pi sessions
   smoke-codex.ts            codex adapter sanity check
   smoke-claude.ts           claude adapter sanity check
-  smoke-opencode.ts         opencode adapter sanity check (952 sessions)
+  smoke-opencode.ts         opencode adapter sanity check
   smoke-cursor.ts           cursor adapter sanity check (state.vscdb composers)
   smoke-vscode.ts           vscode adapter sanity check (Copilot chat sessions)
   verify-ui.ts              drives every screen headlessly at several terminal sizes
   verify-codex-fixture.ts   codex adapter checks against a fixture
+  verify-fixtures.ts        Pi, Claude Code and cache checks on synthetic sessions
   verify-compaction.ts      compaction / before-after diff checks
   verify-integrations.ts    adapter discovery checks across installed agents
   verify-release.ts         smoke-tests a compiled standalone binary
@@ -293,8 +303,8 @@ registering it in `registry.ts` — the renderer is shared.
 
 - [x] Pi adapter with per-prompt before/after context
 - [x] Codex adapter — exact context (system prompt inline), no reconstruction
-- [x] Claude Code adapter — exact per-request usage; system prompt not persisted
-- [x] opencode adapter — SQLite with 1548 sessions; exact per-request tokens,
+- [x] Claude Code adapter — exact per-request usage; stored prompt snapshots
+- [x] opencode adapter — SQLite; exact per-request tokens,
   compaction tracking with history cutoff (truthful +N/−M diff)
 - [x] Fuzzy content search across all sessions (fff), with jump-to-turn
 - [x] Cursor / VS Code Copilot (VS Code: mutation-log chatSessions jsonl +

@@ -22,7 +22,7 @@ export function createSearchPanel(): ScreenInstance {
 
     if (timer === null && !pollingDone) {
       timer = setInterval(() => {
-        if (lastCtx?.searchIndex?.ready || lastCtx?.searchIndex?.error) {
+        if (lastCtx?.searchIndex?.ready || lastCtx?.searchIndex?.error || lastCtx?.renderer.isDestroyed) {
           pollingDone = true
           if (timer) {
             clearInterval(timer)

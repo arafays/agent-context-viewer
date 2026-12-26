@@ -30,7 +30,7 @@ const index: SearchIndex = {
   writeSession: () => 0, getCachedText: () => "", destroy: () => {}
 }
 mock.module("../src/adapters/registry.ts", () => ({
-  TOOLS: [{ id: "pi", name: "Pi", available: true }], availableTools: () => ["pi"], loadSession: () => session
+  TOOLS: [{ id: "pi", name: "Pi", available: true }, { id: "codex", name: "Codex", available: true }, { id: "claude", name: "Claude Code", available: true }], availableTools: () => ["pi"], loadSession: () => session
 }))
 mock.module("../src/engine/session-store.ts", () => ({
   discoverSession: () => null,
@@ -38,6 +38,7 @@ mock.module("../src/engine/session-store.ts", () => ({
 }))
 mock.module("../src/engine/search-index.ts", () => ({ buildSearchIndex: () => ({ index }) }))
 const { createSearchPanel } = await import("../src/ui/search-panel.ts")
+const { createHome } = await import("../src/ui/home.ts")
 const { createSessionList } = await import("../src/ui/session-list.ts")
 const { createContextView } = await import("../src/ui/context-view.ts")
 const { createContextFilesView } = await import("../src/ui/context-files-view.ts")
@@ -76,6 +77,21 @@ for (const [width, height] of [[80, 24], [120, 40], [60, 20]] as const) {
     let frame = setup.captureCharFrame()
     assert(frame.includes("Investigate search"))
     assert(!frame.includes("Other project"))
+    screen = createHome("pi")
+    screen.render(box, ctx)
+    const selectedTool = async () => {
+      await setup.renderOnce()
+      return setup.captureCharFrame().match(/PROJECTS — ([^·│]+?)\s*(?:·|│)/)?.[1]
+    }
+    assert.equal(await selectedTool(), "Pi")
+    setup.mockInput.pressTab()
+    assert.equal(await selectedTool(), "Codex")
+    setup.mockInput.pressTab({ shift: true })
+    assert.equal(await selectedTool(), "Pi", "Shift+Tab goes back")
+    setup.mockInput.pressTab({ shift: true })
+    assert.equal(await selectedTool(), "Claude Code", "Shift+Tab wraps to the last tool")
+    setup.mockInput.pressTab()
+    assert.equal(await selectedTool(), "Pi", "Tab wraps to the first tool")
     screen = createContextView(session)
     screen.render(box, ctx)
     setup.mockInput.pressTab()

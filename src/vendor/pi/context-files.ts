@@ -1,13 +1,14 @@
 /**
- * Vendored from @earendil-works/pi-coding-agent 0.87.1 (MIT):
+ * Vendored from @earendil-works/pi-coding-agent 1.12.0 (MIT):
  * - `dist/core/resource-loader.js` → `loadProjectContextFiles`, `loadContextFileFromDir`, `findShadowedContextFile`
  * - `dist/core/footer-data-provider.js` → `findGitPaths`
+ * - `dist/core/source-info.js` → `getResourcePathKey` (synthetic paths never reach this code)
  * - `dist/utils/paths.js` → `canonicalizePath`, `resolvePath`
  * See NOTE.md in this directory.
  */
 import { existsSync, readFileSync, statSync } from "node:fs"
-import { basename, dirname, join, resolve, sep } from "node:path"
-import { canonicalizePath, resolvePath } from "./paths.ts"
+import { basename, dirname, join, resolve } from "node:path"
+import { canonicalizePath, getPathComparisonKey, isPathWithin, pathsEqual, resolvePath } from "./paths.ts"
 
 export interface ContextFile {
   path: string
@@ -16,6 +17,10 @@ export interface ContextFile {
 
 function stripBom(text: string): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+}
+
+function getResourcePathKey(path: string): string {
+  return getPathComparisonKey(canonicalizePath(path))
 }
 
 function loadContextFileFromDir(dir: string): ContextFile | null {
@@ -87,8 +92,8 @@ function findShadowedContextFile(cwd: string): string | undefined {
   const commonGitDir = canonicalizePath(gitPaths.commonGitDir)
   const worktreeRoot = canonicalizePath(gitPaths.repoDir)
   const mainRepoRoot = dirname(commonGitDir)
-  if (!worktreeRoot.startsWith(`${mainRepoRoot}${sep}`)) return undefined
-  if (canonicalizePath(join(mainRepoRoot, ".git")) !== commonGitDir) return undefined
+  if (!isPathWithin(mainRepoRoot, worktreeRoot) || pathsEqual(worktreeRoot, mainRepoRoot)) return undefined
+  if (!pathsEqual(canonicalizePath(join(mainRepoRoot, ".git")), commonGitDir)) return undefined
   const worktreeContextFile = loadContextFileFromDir(worktreeRoot)
   return worktreeContextFile ? join(mainRepoRoot, basename(worktreeContextFile.path)) : undefined
 }
@@ -102,22 +107,31 @@ export function loadProjectContextFiles(options: { cwd: string; agentDir: string
   const resolvedCwd = resolvePath(options.cwd)
   const resolvedAgentDir = resolvePath(options.agentDir)
   const contextFiles: ContextFile[] = []
-  const seenPaths = new Set<string>()
+  // Keyed by real path: the agent dir can name an ancestor's file through a
+  // symlink, and the same file must be injected only once.
+  const seenPathKeys = new Set<string>()
   const globalContext = loadContextFileFromDir(resolvedAgentDir)
   if (globalContext) {
     contextFiles.push(globalContext)
-    seenPaths.add(globalContext.path)
+    seenPathKeys.add(getResourcePathKey(globalContext.path))
   }
   const ancestorContextFiles: ContextFile[] = []
   const shadowedContextFile = findShadowedContextFile(resolvedCwd)
   let currentDir = resolvedCwd
   while (true) {
     const contextFile = loadContextFileFromDir(currentDir)
+    // Compare the directory's real path, not the file's: a worktree AGENTS.md that
+    // symlinks to the main repo's file resolves to the shadowed path itself.
     const isShadowed =
-      shadowedContextFile !== undefined && canonicalizePath(contextFile?.path ?? "") === shadowedContextFile
-    if (contextFile && !isShadowed && !seenPaths.has(contextFile.path)) {
-      ancestorContextFiles.unshift(contextFile)
-      seenPaths.add(contextFile.path)
+      shadowedContextFile !== undefined &&
+      contextFile !== null &&
+      pathsEqual(join(canonicalizePath(currentDir), basename(contextFile.path)), shadowedContextFile)
+    if (contextFile && !isShadowed) {
+      const pathKey = getResourcePathKey(contextFile.path)
+      if (!seenPathKeys.has(pathKey)) {
+        ancestorContextFiles.unshift(contextFile)
+        seenPathKeys.add(pathKey)
+      }
     }
     const parentDir = dirname(currentDir)
     if (parentDir === currentDir) break
